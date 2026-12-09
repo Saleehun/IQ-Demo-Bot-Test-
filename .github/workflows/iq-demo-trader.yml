@@ -1,0 +1,52 @@
+name: IQ demo trader
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'          # starts at 00:00, 06:00, 12:00 and 18:00 UTC; each run lasts about 5 h 45 min
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'dry (no orders), test (2 demo orders) or run (demo trading)'
+        default: 'dry'
+      minutes:
+        description: 'minutes to run (max about 340)'
+        default: '340'
+
+concurrency:
+  group: iq-demo-trader
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+      - run: pip install -r requirements.txt
+      - name: Run the demo trader
+        env:
+          IQ_EMAIL: ${{ secrets.IQ_EMAIL }}
+          IQ_PASS: ${{ secrets.IQ_PASS }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          TR_MODE: ${{ github.event.inputs.mode || vars.TR_MODE || 'dry' }}      # stays "dry" until you set the TR_MODE variable to "run"
+          TR_MINUTES: ${{ github.event.inputs.minutes || '340' }}
+          TR_DURATION: ${{ vars.TR_DURATION || '120' }}
+          TG_EVERY_TRADE: ${{ vars.TG_EVERY_TRADE || '0' }}
+        run: python iq_demo_trader.py
+      - name: Save the logs to the repository
+        if: always()
+        run: |
+          git config user.name "demo-trader"
+          git config user.email "demo-trader@users.noreply.github.com"
+          git add logs 2>/dev/null || true
+          git commit -m "logs $(date -u +%F_%H%M)" || echo "no new logs"
+          git pull --rebase || true
+          git push || true
