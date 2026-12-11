@@ -2,8 +2,8 @@
 name: IQ demo trader
 
 on:
-  schedule:
-    - cron: '0 */6 * * *'
+  
+    
   workflow_dispatch:
     inputs:
       mode:
