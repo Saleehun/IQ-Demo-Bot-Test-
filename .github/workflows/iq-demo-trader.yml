@@ -44,11 +44,7 @@ jobs:
           TG_CHAT: ${{ secrets.TG_CHAT }}
           TR_MODE: ${{ github.event.inputs.mode || vars.TR_MODE || 'dry' }}      # stays "dry" until you set the TR_MODE variable to "run"
           TR_MINUTES: ${{ github.event.inputs.minutes || '340' }}
-          TR_DURATION: ${{ vars.TR_DURATION || '120' }}
-          TG_EVERY_TRADE: ${{ vars.TG_EVERY_TRADE || '0' }}
-        run: python iq_demo_trader.py
-      - name: Keep a copy of the logs as a workflow artifact
-        if: always()
+          TR_DURATION: ${{ vars.TR_DURATION || '120' } 
         uses: actions/upload-artifact@v4
         with:
           name: demo-logs-${{ github.run_id }}
