@@ -1,16 +1,22 @@
+
 name: IQ demo trader
 
 on:
   schedule:
-    - cron: '0 */6 * * *'          # starts at 00:00, 06:00, 12:00 and 18:00 UTC; each run lasts about 5 h 45 min
+    - cron: '0 */6 * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'dry (no orders), test (2 demo orders) or run (demo trading)'
+        description: 'dry, test or run'
         default: 'dry'
+        type: choice
+        options:
+          - dry
+          - test
+          - run
       minutes:
-        description: 'minutes to run (1-345)'
-        default: '340'
+        description: 'Minutes to run (1-345)'
+        default: '10'
 
 concurrency:
   group: iq-demo-trader
@@ -23,31 +29,34 @@ jobs:
   trade:
     runs-on: ubuntu-latest
     timeout-minutes: 355
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
           cache: 'pip'
-      - run: pip install -r requirements.txt
-      - name: Install myiq 0.1.3 after verifying its published checksum
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install verified myiq
         run: |
+          mkdir -p /tmp/myiq
           pip download myiq==0.1.3 --no-deps -d /tmp/myiq
           echo "bf107f2adf4cb8d903d8d5f183ef3ed2b857ac7410be7dc3378b3f4d1e8708fc  /tmp/myiq/myiq-0.1.3-py3-none-any.whl" | sha256sum -c -
           pip install --no-deps /tmp/myiq/myiq-0.1.3-py3-none-any.whl
           pip freeze | grep -i -E "^(myiq|aiohttp|websockets|pydantic|structlog)=="
+
       - name: Run the demo trader
         env:
           IQ_EMAIL: ${{ secrets.IQ_EMAIL }}
           IQ_PASS: ${{ secrets.IQ_PASS }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
-          TR_MODE: ${{ github.event.inputs.mode || vars.TR_MODE || 'dry' }}      # stays "dry" until you set the TR_MODE variable to "run"
-          TR_MINUTES: ${{ github.event.inputs.minutes || '340' }}
-          TR_DURATION: ${{ vars.TR_DURATION || '120' } 
-        uses: actions/upload-artifact@v4
-        with:
-          name: demo-logs-${{ github.run_id }}
-          path: logs/
-          if-no-files-found: ignore
-      
+          TR_MODE: ${{ github.event.inputs.mode || 'dry' }}
+          TR_MINUTES: ${{ github.event.inputs.minutes || '10' }}
+          TR_DURATION: '120'
+          TG_EVERY_TRADE: '0'
+        run: python iq_demo_trader.py
