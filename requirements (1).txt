@@ -1,8 +1,0 @@
-# myiq is NOT listed here: the workflow installs the pinned version 0.1.3 and verifies its SHA-256 checksum first.
-pandas
-numpy
-requests
-aiohttp
-websockets
-pydantic
-structlog
