@@ -1,10 +1,7 @@
 
 name: IQ demo trader
-
-on:
   
-    
-  workflow_dispatch:
+  
     inputs:
       mode:
         description: 'dry, test or run'
