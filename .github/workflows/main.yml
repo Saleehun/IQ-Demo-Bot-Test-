@@ -1,0 +1,69 @@
+name: IQ demo trader v2.1
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'dry or run (test mode is disabled in v2.1)'
+        default: 'dry'
+        type: choice
+        options:
+          - dry
+          - run
+      minutes:
+        description: 'Minutes to run (1-345)'
+        default: '10'
+
+concurrency:
+  group: iq-demo-trader
+  cancel-in-progress: false
+
+# Required to commit the persistent risk-state JSON before/after orders.
+permissions:
+  contents: write
+
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install numpy pandas requests
+
+      - name: Install verified myiq
+        run: |
+          mkdir -p /tmp/myiq
+          pip download myiq==0.1.3 --no-deps -d /tmp/myiq
+          echo "bf107f2adf4cb8d903d8d5f183ef3ed2b857ac7410be7dc3378b3f4d1e8708fc  /tmp/myiq/myiq-0.1.3-py3-none-any.whl" | sha256sum -c -
+          pip install --no-deps /tmp/myiq/myiq-0.1.3-py3-none-any.whl
+          pip freeze | grep -i -E "^(myiq|aiohttp|websockets|pydantic|structlog)=="
+
+      - name: Run demo trader v2.1
+        env:
+          IQ_EMAIL: ${{ secrets.IQ_EMAIL }}
+          IQ_PASS: ${{ secrets.IQ_PASS }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          GITHUB_TOKEN: ${{ github.token }}
+          TR_MODE: ${{ github.event.inputs.mode || 'dry' }}
+          TR_MINUTES: ${{ github.event.inputs.minutes || '10' }}
+          TR_DURATION: '120'
+          TG_EVERY_TRADE: '0'
+        run: python iq_demo_trader_v2.1.py
+
+      - name: Upload run logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iq-demo-trader-v2.1-${{ github.run_id }}
+          path: logs/*.csv
+          if-no-files-found: ignore
