@@ -1,7 +1,7 @@
-
 name: IQ demo trader
-  
-  
+
+on:
+  workflow_dispatch:
     inputs:
       mode:
         description: 'dry, test or run'
@@ -57,3 +57,4 @@ jobs:
           TR_DURATION: '120'
           TG_EVERY_TRADE: '0'
         run: python iq_demo_trader.py
+        
