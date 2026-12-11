@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   trade:
@@ -54,12 +54,4 @@ jobs:
           name: demo-logs-${{ github.run_id }}
           path: logs/
           if-no-files-found: ignore
-      - name: Save the logs to the repository
-        if: always()
-        run: |
-          git config user.name "demo-trader"
-          git config user.email "demo-trader@users.noreply.github.com"
-          git add logs 2>/dev/null || true
-          git diff --cached --quiet && { echo "no new logs"; exit 0; }
-          git commit -m "logs $(date -u +%F_%H%M)"
-          git pull --rebase && git push || { sleep 5; git pull --rebase && git push; }
+      
