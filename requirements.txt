@@ -1,4 +1,0 @@
-myiq
-pandas
-numpy
-requests
