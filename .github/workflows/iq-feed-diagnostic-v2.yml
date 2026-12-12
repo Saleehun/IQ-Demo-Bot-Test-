@@ -36,8 +36,7 @@ jobs:
           pip download myiq==0.1.3 --no-deps -d /tmp/myiq
           echo "bf107f2adf4cb8d903d8d5f183ef3ed2b857ac7410be7dc3378b3f4d1e8708fc  /tmp/myiq/myiq-0.1.3-py3-none-any.whl" | sha256sum -c -
           pip install --no-deps /tmp/myiq/myiq-0.1.3-py3-none-any.whl
-          pip install aiohttp websockets pydantic structlog
-
+          pip install aiohttp websockets pydantic structlog"httpx>=0.24.0"
       - name: Run offline tests
         run: python -m unittest -v test_iq_feed_diagnostic_v2.py
 
