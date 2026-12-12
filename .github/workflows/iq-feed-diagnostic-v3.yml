@@ -1,0 +1,60 @@
+name: IQ OTC Feed Diagnostic v3 - Source and Stream Probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 'Read-only observation duration'
+        default: '5'
+        type: choice
+        options:
+          - '3'
+          - '5'
+          - '10'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iq-otc-feed-diagnostic-v3
+  cancel-in-progress: false
+
+jobs:
+  feed-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned myiq wheel and dependencies
+        run: |
+          mkdir -p /tmp/myiq
+          pip download myiq==0.1.3 --no-deps -d /tmp/myiq
+          echo "bf107f2adf4cb8d903d8d5f183ef3ed2b857ac7410be7dc3378b3f4d1e8708fc  /tmp/myiq/myiq-0.1.3-py3-none-any.whl" | sha256sum -c -
+          pip install --no-deps /tmp/myiq/myiq-0.1.3-py3-none-any.whl
+          pip install aiohttp websockets pydantic structlog "httpx>=0.24.0"
+
+      - name: Run offline safety tests
+        run: python -m unittest -v test_iq_feed_diagnostic_v3.py
+
+      - name: Run read-only source and stream probe
+        env:
+          IQ_EMAIL: ${{ secrets.IQ_EMAIL }}
+          IQ_PASS: ${{ secrets.IQ_PASS }}
+          TR_MODE: dry
+          TR_MINUTES: ${{ inputs.minutes || '5' }}
+        run: python iq_feed_diagnostic_v3.py
+
+      - name: Upload diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iq-otc-feed-diagnostic-v3-${{ github.run_id }}
+          path: |
+            logs/iq_feed_diagnostic_v3_*.csv
+            logs/myiq_runtime_source_v3_*.txt
+          if-no-files-found: warn
