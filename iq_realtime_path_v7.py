@@ -254,7 +254,7 @@ async def run_probe() -> int:
     # Suppress dependency logs; V7 emits its own sanitized evidence records.
     logging.disable(logging.CRITICAL)
     import structlog
-    structlog.configure(wrapper_class=structlog.make_filtering_bound_logger(logging.CRITICAL + 1))
+    structlog.configure(wrapper_class=structlog.make_filtering_bound_logger(logging.CRITICAL))
     from myiq import IQOption
     from myiq.core.constants import EV_AUTHENTICATED, EV_CANDLE_GENERATED
 
