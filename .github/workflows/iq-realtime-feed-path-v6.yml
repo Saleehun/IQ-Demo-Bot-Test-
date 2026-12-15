@@ -25,12 +25,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout V6 investigation branch
+  uses: actions/checkout@v4
+  with:
+    ref: investigation/iq-feed-diagnostic-v6
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
       - name: Install pinned myiq
         run: |
           mkdir -p /tmp/myiq
