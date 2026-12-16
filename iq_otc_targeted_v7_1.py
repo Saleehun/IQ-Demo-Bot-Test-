@@ -2,23 +2,27 @@
 #!/usr/bin/env python3
 """
 IQ OTC Targeted Forex Realtime Verification V7.1
+Catalogue Inspection Replacement
 
-READ-ONLY diagnostic:
+READ-ONLY:
 - No buy/sell calls.
 - No order placement.
 - No balance changes.
-- Dynamically resolves OTC active IDs.
-- Polls one-minute candles for five Forex OTC pairs.
-- Checks timestamp freshness, candle advancement and OHLC updates.
+- Recursively inspects the binary catalogue.
+- Resolves five requested Forex OTC pairs.
+- Polls one-minute candles.
+- Checks freshness and candle updates.
 - Saves CSV observations and a JSON summary.
 
-Important:
-This is a polling/candle-feed diagnostic. It does not prove raw
-WebSocket subscription acknowledgements or internal dispatcher events.
+IMPORTANT:
+This verifies candle polling only.
+It does not prove raw WebSocket subscription
+acknowledgements or internal dispatcher events.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import csv
 import hashlib
@@ -31,15 +35,14 @@ import re
 import sys
 import time
 
-from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 
-# ---------------------------------------------------------
+# =========================================================
 # CONFIGURATION
-# ---------------------------------------------------------
+# =========================================================
 
 TARGETS = {
     "EURUSD_OTC": {"eurusdotc"},
@@ -51,14 +54,17 @@ TARGETS = {
 
 LOG_DIR = Path("logs")
 
-POLL_SECONDS = int(os.getenv("V71_POLL_SECONDS", "10"))
-OBSERVATION_MINUTES = int(os.getenv("V71_MINUTES", "5"))
+POLL_SECONDS = int(
+    os.getenv("V71_POLL_SECONDS", "10")
+)
+
+OBSERVATION_MINUTES = int(
+    os.getenv("V71_MINUTES", "5")
+)
 
 CANDLE_SECONDS = 60
 CANDLE_COUNT = 3
 
-# A candle timestamp may be slightly ahead due to server/client
-# clock differences. More than 120 seconds old is stale.
 MAX_AGE_SECONDS = 120
 MAX_FUTURE_SECONDS = 10
 
@@ -79,201 +85,558 @@ CSV_FIELDS = [
 ]
 
 
-# ---------------------------------------------------------
+# =========================================================
 # LOGGING
-# ---------------------------------------------------------
+# =========================================================
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 
-logger = logging.getLogger("iq_otc_targeted_v7_1")
+logger = logging.getLogger(
+    "iq_otc_targeted_v7_1"
+)
 
 
-# ---------------------------------------------------------
+# =========================================================
 # GENERAL HELPERS
-# ---------------------------------------------------------
+# =========================================================
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
 def normalize_name(value: Any) -> str:
-    """Normalize an instrument name for exact alias matching."""
-    return re.sub(r"[^a-z0-9]", "", str(value).lower())
+    return re.sub(
+        r"[^a-z0-9]",
+        "",
+        str(value).lower()
+    )
+
+
+def is_otc_symbol(value: Any) -> bool:
+
+    normalized = normalize_name(value)
+
+    return (
+        normalized.endswith("otc")
+        and len(normalized) >= 9
+    )
 
 
 def epoch_seconds(value: Any) -> int:
-    """
-    Normalize Unix timestamps.
 
-    Accepts seconds or milliseconds.
-    Rejects fractional, invalid and implausible timestamps.
-    """
     if isinstance(value, bool):
-        raise ValueError("Boolean is not a valid timestamp")
+        raise ValueError(
+            "Boolean is not a valid timestamp"
+        )
 
     number = float(value)
 
     if not math.isfinite(number):
-        raise ValueError("Timestamp is not finite")
+        raise ValueError(
+            "Timestamp is not finite"
+        )
 
     if not number.is_integer():
-        raise ValueError("Fractional timestamp rejected")
+        raise ValueError(
+            "Fractional timestamp rejected"
+        )
 
     number = int(number)
 
-    # Milliseconds are currently around 13 digits.
     if number > 10_000_000_000:
         number //= 1000
 
     if number < 1_000_000_000:
-        raise ValueError("Timestamp is outside supported range")
+        raise ValueError(
+            "Timestamp outside supported range"
+        )
 
     return number
 
 
 def finite_number(value: Any, field: str) -> float:
+
     number = float(value)
 
     if not math.isfinite(number):
-        raise ValueError(f"{field} is not finite")
+        raise ValueError(
+            f"{field} is not finite"
+        )
 
     return number
 
 
-def get_first(mapping: dict, names: tuple[str, ...]) -> Any:
+def get_first(
+    mapping: dict,
+    names: tuple[str, ...]
+) -> Any:
+
     for name in names:
-        if name in mapping:
+
+        if (
+            name in mapping
+            and mapping[name] is not None
+        ):
             return mapping[name]
 
-    raise KeyError(f"Missing fields: {names}")
+    raise KeyError(
+        f"Missing fields: {names}"
+    )
 
 
-# ---------------------------------------------------------
-# CATALOGUE RESOLUTION
-# ---------------------------------------------------------
+# =========================================================
+# CATALOGUE INSPECTION
+# =========================================================
 
-def extract_catalogue_entries(catalogue: Any) -> list[tuple[str, Any]]:
+NAME_KEYS = (
+    "name",
+    "symbol",
+    "active_name",
+    "instrument_name",
+    "ticker",
+    "underlying",
+)
+
+ID_KEYS = (
+    "active_id",
+    "activeId",
+    "instrument_id",
+    "instrumentId",
+    "id",
+)
+
+
+def inspect_catalogue_structure(
+    obj: Any,
+    path: str = "root",
+    depth: int = 0,
+    max_depth: int = 5,
+) -> None:
+
     """
-    Extract (instrument_name, active_id) entries from common
-    dictionary/list catalogue formats.
+    Log bounded catalogue structure.
 
-    The function deliberately avoids guessing IDs from pair names.
+    Does not dump the entire catalogue or arbitrary
+    string values that could contain sensitive data.
     """
 
-    entries: list[tuple[str, Any]] = []
+    if depth > max_depth:
+        return
 
-    if isinstance(catalogue, dict):
-        # Format: {"EURUSD-OTC": 123}
-        for key, value in catalogue.items():
-            if isinstance(value, (int, str)):
-                entries.append((str(key), value))
-                continue
+    if isinstance(obj, dict):
 
-            if isinstance(value, dict):
-                name = (
-                    value.get("name")
-                    or value.get("symbol")
-                    or value.get("active")
-                    or key
-                )
+        keys = [
+            str(k)
+            for k in list(obj.keys())[:30]
+        ]
 
-                active_id = (
-                    value.get("active_id")
-                    or value.get("activeId")
-                    or value.get("id")
-                    or value.get("instrument_id")
-                )
+        logger.info(
+            "CATALOGUE_STRUCTURE path=%s "
+            "type=dict key_count=%d keys=%s",
+            path,
+            len(obj),
+            keys,
+        )
 
-                if active_id is not None:
-                    entries.append((str(name), active_id))
+        for key, value in list(obj.items())[:15]:
 
-        return entries
+            key_text = str(key)
 
-    if isinstance(catalogue, (list, tuple)):
-        for item in catalogue:
-            if not isinstance(item, dict):
-                continue
-
-            name = (
-                item.get("name")
-                or item.get("symbol")
-                or item.get("active")
+            normalized_key = normalize_name(
+                key_text
             )
 
-            active_id = (
-                item.get("active_id")
-                or item.get("activeId")
-                or item.get("id")
-                or item.get("instrument_id")
+            if isinstance(
+                value,
+                (dict, list, tuple)
+            ):
+
+                inspect_catalogue_structure(
+                    value,
+                    f"{path}.{key_text[:60]}",
+                    depth + 1,
+                    max_depth,
+                )
+
+            elif (
+                normalized_key
+                in {
+                    normalize_name(k)
+                    for k in NAME_KEYS
+                }
+                and isinstance(value, str)
+            ):
+
+                normalized_value = normalize_name(
+                    value
+                )
+
+                known_aliases = {
+                    alias
+                    for aliases in TARGETS.values()
+                    for alias in aliases
+                }
+
+                if (
+                    is_otc_symbol(value)
+                    or any(
+                        normalized_value.endswith(alias)
+                        for alias in known_aliases
+                    )
+                ):
+
+                    logger.info(
+                        "CATALOGUE_CANDIDATE_NAME "
+                        "path=%s.%s value=%s",
+                        path,
+                        key_text[:60],
+                        value[:80],
+                    )
+
+    elif isinstance(obj, (list, tuple)):
+
+        logger.info(
+            "CATALOGUE_STRUCTURE path=%s "
+            "type=%s length=%d",
+            path,
+            type(obj).__name__,
+            len(obj),
+        )
+
+        for index, value in enumerate(obj[:8]):
+
+            if isinstance(
+                value,
+                (dict, list, tuple)
+            ):
+
+                inspect_catalogue_structure(
+                    value,
+                    f"{path}[{index}]",
+                    depth + 1,
+                    max_depth,
+                )
+
+    else:
+
+        logger.info(
+            "CATALOGUE_STRUCTURE path=%s type=%s",
+            path,
+            type(obj).__name__,
+        )
+
+
+# =========================================================
+# RECURSIVE CATALOGUE PARSER
+# =========================================================
+
+def extract_catalogue_entries(
+    catalogue: Any
+) -> list[tuple[str, Any]]:
+
+    """
+    Extract instrument names and active IDs.
+
+    Supported common formats:
+
+    [
+        {"name": "EURUSD-OTC", "id": 123}
+    ]
+
+    {
+        "EURUSD-OTC": 123
+    }
+
+    {
+        "123": {
+            "name": "EURUSD-OTC"
+        }
+    }
+
+    Nested dictionaries and lists are also inspected.
+    """
+
+    entries = []
+
+    seen = set()
+
+    name_key_norms = {
+        normalize_name(key)
+        for key in NAME_KEYS
+    }
+
+    id_key_norms = {
+        normalize_name(key)
+        for key in ID_KEYS
+    }
+
+    def add(name, active_id):
+
+        if name is None or active_id is None:
+            return
+
+        if isinstance(active_id, bool):
+            return
+
+        if isinstance(
+            active_id,
+            (dict, list, tuple)
+        ):
+            return
+
+        name_text = str(name).strip()
+
+        id_text = str(active_id).strip()
+
+        if not name_text or not id_text:
+            return
+
+        marker = (
+            normalize_name(name_text),
+            id_text,
+        )
+
+        if marker not in seen:
+
+            entries.append(
+                (name_text, active_id)
             )
 
-            if name is not None and active_id is not None:
-                entries.append((str(name), active_id))
+            seen.add(marker)
+
+    def walk(
+        node,
+        parent_key=None,
+        depth=0,
+    ):
+
+        if depth > 12:
+            return
+
+        if isinstance(node, (list, tuple)):
+
+            for item in node:
+
+                walk(
+                    item,
+                    None,
+                    depth + 1,
+                )
+
+            return
+
+        if not isinstance(node, dict):
+            return
+
+        name = None
+        active_id = None
+
+        # Find an explicit instrument name.
+
+        for key, value in node.items():
+
+            key_norm = normalize_name(key)
+
+            if (
+                key_norm in name_key_norms
+                and isinstance(value, str)
+                and value.strip()
+            ):
+
+                name = value.strip()
+                break
+
+        # Find an explicit active ID.
+
+        for key, value in node.items():
+
+            key_norm = normalize_name(key)
+
+            if (
+                key_norm in id_key_norms
+                and value is not None
+                and not isinstance(
+                    value,
+                    (dict, list, tuple, bool)
+                )
+            ):
+
+                active_id = value
+                break
+
+        # Support dictionaries keyed by symbol.
+
+        if (
+            name is None
+            and parent_key is not None
+            and is_otc_symbol(parent_key)
+        ):
+
+            name = str(parent_key)
+
+        if name is not None and active_id is not None:
+
+            add(
+                name,
+                active_id
+            )
+
+        # Support numeric dictionary keys as IDs.
+
+        if (
+            name is not None
+            and active_id is None
+            and parent_key is not None
+            and str(parent_key).isdigit()
+        ):
+
+            add(
+                name,
+                parent_key
+            )
+
+        for key, value in node.items():
+
+            # Format: {"EURUSD-OTC": 1861}
+
+            if (
+                is_otc_symbol(key)
+                and isinstance(value, (int, str))
+                and str(value).strip().isdigit()
+            ):
+
+                add(
+                    key,
+                    value
+                )
+
+            if isinstance(
+                value,
+                (dict, list, tuple)
+            ):
+
+                walk(
+                    value,
+                    key,
+                    depth + 1,
+                )
+
+    walk(catalogue)
+
+    # Support catalogue objects with to_dict().
+
+    if (
+        not entries
+        and hasattr(catalogue, "to_dict")
+    ):
+
+        try:
+
+            converted = catalogue.to_dict()
+
+            if converted is not catalogue:
+
+                return extract_catalogue_entries(
+                    converted
+                )
+
+        except Exception:
+
+            pass
 
     return entries
 
 
-def resolve_targets(catalogue: Any) -> dict[str, Any]:
-    """
-    Resolve the five requested OTC pairs using exact normalized names.
+# =========================================================
+# TARGET RESOLUTION
+# =========================================================
 
-    Missing and ambiguous matches are not silently accepted.
-    """
+def resolve_targets(
+    catalogue: Any
+) -> dict[str, Any]:
 
-    entries = extract_catalogue_entries(catalogue)
-    resolved: dict[str, Any] = {}
+    entries = extract_catalogue_entries(
+        catalogue
+    )
+
+    resolved = {}
 
     for target, aliases in TARGETS.items():
-        matches = []
+
+        matches = {}
 
         for name, active_id in entries:
+
             normalized = normalize_name(name)
 
-            if normalized in aliases:
-                matches.append((name, active_id))
+            if any(
+                normalized == alias
+                or normalized.endswith(alias)
+                for alias in aliases
+            ):
+
+                matches[str(active_id)] = (
+                    name,
+                    active_id,
+                )
 
         if len(matches) > 1:
+
             raise ValueError(
-                f"Ambiguous catalogue match for {target}: {matches}"
+                f"Ambiguous catalogue match "
+                f"for {target}: "
+                f"{list(matches.values())}"
             )
 
         if len(matches) == 1:
-            resolved[target] = matches[0][1]
+
+            resolved[target] = next(
+                iter(matches.values())
+            )[1]
 
     return resolved
 
 
-# ---------------------------------------------------------
+# =========================================================
 # CANDLE NORMALIZATION
-# ---------------------------------------------------------
+# =========================================================
 
-def normalize_candles(raw_candles: Any) -> list[dict]:
-    """
-    Normalize IQ candle records into sorted OHLC observations.
+def normalize_candles(
+    raw_candles: Any
+) -> list[dict]:
 
-    Supported timestamp keys:
-    from, from_time, from_, time, t
+    if not isinstance(
+        raw_candles,
+        (list, tuple)
+    ):
 
-    Supported OHLC keys:
-    open/o, close/c, min/low/l, max/high/h
-    """
-
-    if not isinstance(raw_candles, (list, tuple)):
-        raise ValueError("Candle response must be a list or tuple")
+        raise ValueError(
+            "Candle response must be a list or tuple"
+        )
 
     normalized = []
 
     for candle in raw_candles:
+
         if not isinstance(candle, dict):
-            raise ValueError("Candle record must be a dictionary")
+
+            raise ValueError(
+                "Candle record must be a dictionary"
+            )
 
         timestamp = epoch_seconds(
             get_first(
                 candle,
-                ("from", "from_time", "from_", "time", "t"),
+                (
+                    "from",
+                    "from_time",
+                    "from_",
+                    "time",
+                    "t",
+                ),
             )
         )
 
@@ -297,17 +660,40 @@ def normalize_candles(raw_candles: Any) -> list[dict]:
             "high",
         )
 
-        if min(open_price, close_price, low_price, high_price) <= 0:
-            raise ValueError("OHLC prices must be positive")
+        if min(
+            open_price,
+            close_price,
+            low_price,
+            high_price,
+        ) <= 0:
+
+            raise ValueError(
+                "OHLC prices must be positive"
+            )
 
         if low_price > high_price:
-            raise ValueError("Low is greater than high")
 
-        if low_price > min(open_price, close_price):
-            raise ValueError("Low is above open/close")
+            raise ValueError(
+                "Low is greater than high"
+            )
 
-        if high_price < max(open_price, close_price):
-            raise ValueError("High is below open/close")
+        if low_price > min(
+            open_price,
+            close_price,
+        ):
+
+            raise ValueError(
+                "Low is above open/close"
+            )
+
+        if high_price < max(
+            open_price,
+            close_price,
+        ):
+
+            raise ValueError(
+                "High is below open/close"
+            )
 
         normalized.append({
             "timestamp": timestamp,
@@ -317,43 +703,61 @@ def normalize_candles(raw_candles: Any) -> list[dict]:
             "close": close_price,
         })
 
-    normalized.sort(key=lambda item: item["timestamp"])
+    normalized.sort(
+        key=lambda item: item["timestamp"]
+    )
 
-    timestamps = [item["timestamp"] for item in normalized]
+    timestamps = [
+        item["timestamp"]
+        for item in normalized
+    ]
 
     if len(timestamps) != len(set(timestamps)):
-        raise ValueError("Duplicate candle timestamps detected")
+
+        raise ValueError(
+            "Duplicate candle timestamps detected"
+        )
 
     return normalized
 
 
 def candle_signature(candle: dict) -> str:
-    """
-    Create an in-memory fingerprint for detecting OHLC changes.
-
-    Raw OHLC prices are not written to the diagnostic CSV.
-    """
 
     payload = "|".join(
         str(candle[key])
-        for key in ("open", "high", "low", "close")
+        for key in (
+            "open",
+            "high",
+            "low",
+            "close",
+        )
     )
 
-    return hashlib.sha256(payload.encode()).hexdigest()
+    return hashlib.sha256(
+        payload.encode()
+    ).hexdigest()
 
 
-# ---------------------------------------------------------
+# =========================================================
 # FRESHNESS
-# ---------------------------------------------------------
+# =========================================================
 
-def candle_age(timestamp: int, now: int | None = None) -> int:
+def candle_age(
+    timestamp: int,
+    now: int | None = None
+) -> int:
+
     if now is None:
         now = int(time.time())
 
     return now - timestamp
 
 
-def is_fresh(timestamp: int, now: int | None = None) -> bool:
+def is_fresh(
+    timestamp: int,
+    now: int | None = None
+) -> bool:
+
     age = candle_age(timestamp, now)
 
     return (
@@ -363,39 +767,50 @@ def is_fresh(timestamp: int, now: int | None = None) -> bool:
     )
 
 
-# ---------------------------------------------------------
+# =========================================================
 # ASYNC / SYNC CLIENT COMPATIBILITY
-# ---------------------------------------------------------
+# =========================================================
 
 async def call_client(method, *args):
-    """
-    Support both synchronous and asynchronous client methods.
-
-    Synchronous calls run in a worker thread so they do not block
-    the asyncio polling loop.
-    """
 
     if inspect.iscoroutinefunction(method):
+
         return await method(*args)
 
-    result = await asyncio.to_thread(method, *args)
+    result = await asyncio.to_thread(
+        method,
+        *args,
+    )
 
     if inspect.isawaitable(result):
+
         return await result
 
     return result
 
 
-# ---------------------------------------------------------
+# =========================================================
 # CSV OUTPUT
-# ---------------------------------------------------------
+# =========================================================
 
-def append_csv(path: Path, row: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def append_csv(
+    path: Path,
+    row: dict
+) -> None:
+
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
     exists = path.exists()
 
-    with path.open("a", newline="", encoding="utf-8") as file:
+    with path.open(
+        "a",
+        newline="",
+        encoding="utf-8",
+    ) as file:
+
         writer = csv.DictWriter(
             file,
             fieldnames=CSV_FIELDS,
@@ -407,21 +822,124 @@ def append_csv(path: Path, row: dict) -> None:
         writer.writerow(row)
 
 
-# ---------------------------------------------------------
-# DIAGNOSTIC RUN
-# ---------------------------------------------------------
+# =========================================================
+# OFFLINE SELF-TESTS
+# =========================================================
+
+def run_self_tests() -> int:
+
+    sample_catalogue = {
+        "instruments": [
+            {
+                "name": "EUR/USD-OTC",
+                "active_id": 1861,
+            },
+            {
+                "symbol": "GBPUSD_OTC",
+                "id": 1867,
+            },
+            {
+                "id": 1865,
+                "name": "USDJPY-OTC",
+            },
+            {
+                "instrument_name": "AUDUSD-OTC",
+                "instrument_id": 1870,
+            },
+            {
+                "name": "EURJPY-OTC",
+                "activeId": 1864,
+            },
+        ]
+    }
+
+    expected = {
+        "EURUSD_OTC": 1861,
+        "GBPUSD_OTC": 1867,
+        "USDJPY_OTC": 1865,
+        "AUDUSD_OTC": 1870,
+        "EURJPY_OTC": 1864,
+    }
+
+    assert (
+        resolve_targets(sample_catalogue)
+        == expected
+    )
+
+    mapping_catalogue = {
+        "EURUSD-OTC": 1861
+    }
+
+    assert (
+        resolve_targets(mapping_catalogue)
+        == {"EURUSD_OTC": 1861}
+    )
+
+    numeric_key_catalogue = {
+        "instruments": {
+            "1861": {
+                "name": "EURUSD-OTC"
+            }
+        }
+    }
+
+    assert (
+        resolve_targets(numeric_key_catalogue)
+        == {"EURUSD_OTC": 1861}
+    )
+
+    candles = normalize_candles([
+        {
+            "from": 1797408000,
+            "open": 1.1,
+            "close": 1.2,
+            "min": 1.0,
+            "max": 1.3,
+        }
+    ])
+
+    assert len(candles) == 1
+
+    assert (
+        candles[0]["timestamp"]
+        == 1797408000
+    )
+
+    assert is_fresh(
+        1800000000,
+        now=1800000000,
+    )
+
+    print(
+        "SELF_TEST_PASS: catalogue parser, "
+        "numeric-key parser, candle normalization, "
+        "freshness"
+    )
+
+    return 0
+
+
+# =========================================================
+# MAIN DIAGNOSTIC
+# =========================================================
 
 async def run() -> int:
 
     if OBSERVATION_MINUTES not in ALLOWED_MINUTES:
+
         raise ValueError(
-            f"V71_MINUTES must be one of {sorted(ALLOWED_MINUTES)}"
+            f"V71_MINUTES must be one of "
+            f"{sorted(ALLOWED_MINUTES)}"
         )
 
     if not 5 <= POLL_SECONDS <= 30:
-        raise ValueError("V71_POLL_SECONDS must be between 5 and 30")
+
+        raise ValueError(
+            "V71_POLL_SECONDS must be between 5 and 30"
+        )
 
     if os.getenv("TR_MODE", "").lower() != "dry":
+
         raise RuntimeError(
             "Safety stop: TR_MODE must be set to dry"
         )
@@ -430,33 +948,51 @@ async def run() -> int:
     password = os.getenv("IQ_PASS")
 
     if not email or not password:
+
         raise RuntimeError(
             "Missing IQ_EMAIL or IQ_PASS GitHub secrets"
         )
 
     try:
+
         from myiq import IQOption
+
     except ImportError as exc:
+
         raise RuntimeError(
             "Cannot import IQOption from myiq"
         ) from exc
 
-    run_id = os.getenv("GITHUB_RUN_ID", str(int(time.time())))
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    run_id = os.getenv(
+        "GITHUB_RUN_ID",
+        str(int(time.time())),
+    )
 
-    csv_path = LOG_DIR / f"iq_otc_targeted_v7_1_{run_id}.csv"
+    LOG_DIR.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    csv_path = (
+        LOG_DIR
+        / f"iq_otc_targeted_v7_1_{run_id}.csv"
+    )
+
     summary_path = (
-        LOG_DIR / f"iq_otc_targeted_v7_1_summary_{run_id}.json"
+        LOG_DIR
+        / f"iq_otc_targeted_v7_1_summary_{run_id}.json"
     )
 
     summary = {
-        "version": "V7.1",
+        "version": "V7.1-catalogue-inspection",
         "mode": "READ_ONLY",
         "started_at_utc": utc_now(),
         "observation_minutes": OBSERVATION_MINUTES,
         "poll_seconds": POLL_SECONDS,
         "targets": {},
         "catalogue_missing": [],
+        "catalogue_entry_count": 0,
+        "catalogue_entry_sample": [],
         "errors": [],
         "overall_status": "FAIL",
         "limitations": [
@@ -468,6 +1004,7 @@ async def run() -> int:
     }
 
     for target in TARGETS:
+
         summary["targets"][target] = {
             "active_id": None,
             "observations": 0,
@@ -479,11 +1016,18 @@ async def run() -> int:
             "last_signature": None,
         }
 
-    iq = IQOption(email, password)
+    iq = IQOption(
+        email,
+        password,
+    )
+
     connected = False
 
     try:
-        logger.info("connecting_to_iq_option")
+
+        logger.info(
+            "connecting_to_iq_option"
+        )
 
         await asyncio.wait_for(
             call_client(iq.start),
@@ -491,24 +1035,85 @@ async def run() -> int:
         )
 
         connected = True
-        logger.info("client_start_completed")
 
-        logger.info("fetching_binary_catalogue")
+        logger.info(
+            "client_start_completed"
+        )
+
+        logger.info(
+            "fetching_binary_catalogue"
+        )
 
         catalogue = await asyncio.wait_for(
-            call_client(iq.get_actives, "binary"),
+            call_client(
+                iq.get_actives,
+                "binary",
+            ),
             timeout=45,
         )
 
-        resolved = resolve_targets(catalogue)
+        # Inspect actual catalogue structure.
+
+        logger.info(
+            "inspecting_binary_catalogue_structure"
+        )
+
+        inspect_catalogue_structure(
+            catalogue
+        )
+
+        # Extract and record a limited sample.
+
+        entries = extract_catalogue_entries(
+            catalogue
+        )
+
+        summary["catalogue_entry_count"] = len(
+            entries
+        )
+
+        summary["catalogue_entry_sample"] = [
+            {
+                "name": name,
+                "active_id": str(active_id),
+            }
+            for name, active_id in entries[:30]
+        ]
+
+        logger.info(
+            "catalogue_entries_extracted "
+            "count=%d sample=%s",
+            len(entries),
+            summary["catalogue_entry_sample"],
+        )
+
+        # Resolve requested instruments.
+
+        resolved = resolve_targets(
+            catalogue
+        )
 
         for target in TARGETS:
+
             if target not in resolved:
-                summary["catalogue_missing"].append(target)
-                logger.warning("target_missing: %s", target)
+
+                summary["catalogue_missing"].append(
+                    target
+                )
+
+                logger.warning(
+                    "target_missing: %s",
+                    target,
+                )
+
             else:
+
                 active_id = resolved[target]
-                summary["targets"][target]["active_id"] = str(active_id)
+
+                summary["targets"][target][
+                    "active_id"
+                ] = str(active_id)
+
                 logger.info(
                     "target_resolved: %s active_id=%s",
                     target,
@@ -516,14 +1121,23 @@ async def run() -> int:
                 )
 
         if not resolved:
+
             raise RuntimeError(
-                "None of the five requested OTC pairs were resolved"
+                "None of the five requested OTC pairs "
+                "were resolved. Catalogue inspection "
+                "has been saved in the summary."
             )
 
-        end_time = time.monotonic() + OBSERVATION_MINUTES * 60
+        # Begin candle polling.
+
+        end_time = (
+            time.monotonic()
+            + OBSERVATION_MINUTES * 60
+        )
 
         logger.info(
-            "observation_started minutes=%s poll_seconds=%s",
+            "observation_started minutes=%s "
+            "poll_seconds=%s",
             OBSERVATION_MINUTES,
             POLL_SECONDS,
         )
@@ -549,6 +1163,7 @@ async def run() -> int:
                 }
 
                 try:
+
                     raw = await asyncio.wait_for(
                         call_client(
                             iq.get_candles,
@@ -559,20 +1174,39 @@ async def run() -> int:
                         timeout=20,
                     )
 
-                    candles = normalize_candles(raw)
+                    candles = normalize_candles(
+                        raw
+                    )
 
                     if not candles:
-                        raise ValueError("Empty candle response")
+
+                        raise ValueError(
+                            "Empty candle response"
+                        )
 
                     latest = candles[-1]
+
                     timestamp = latest["timestamp"]
-                    signature = candle_signature(latest)
 
-                    age = candle_age(timestamp)
-                    fresh = is_fresh(timestamp)
+                    signature = candle_signature(
+                        latest
+                    )
 
-                    previous_timestamp = state["last_timestamp"]
-                    previous_signature = state["last_signature"]
+                    age = candle_age(
+                        timestamp
+                    )
+
+                    fresh = is_fresh(
+                        timestamp
+                    )
+
+                    previous_timestamp = (
+                        state["last_timestamp"]
+                    )
+
+                    previous_signature = (
+                        state["last_signature"]
+                    )
 
                     advanced = (
                         previous_timestamp is not None
@@ -588,15 +1222,19 @@ async def run() -> int:
                     state["observations"] += 1
 
                     if fresh:
+
                         state["fresh_observations"] += 1
 
                     if advanced:
+
                         state["timestamp_advances"] += 1
 
                     if updated:
+
                         state["ohlc_updates"] += 1
 
                     state["last_timestamp"] = timestamp
+
                     state["last_signature"] = signature
 
                     row.update({
@@ -610,8 +1248,9 @@ async def run() -> int:
                     })
 
                     logger.info(
-                        "candle_observation pair=%s fresh=%s "
-                        "age=%s advanced=%s updated=%s",
+                        "candle_observation pair=%s "
+                        "fresh=%s age=%s advanced=%s "
+                        "updated=%s",
                         target,
                         fresh,
                         age,
@@ -620,8 +1259,11 @@ async def run() -> int:
                     )
 
                 except Exception as exc:
+
                     state["errors"] += 1
+
                     state["last_error"] = str(exc)
+
                     row["error"] = str(exc)
 
                     logger.exception(
@@ -629,18 +1271,30 @@ async def run() -> int:
                         target,
                     )
 
-                append_csv(csv_path, row)
+                append_csv(
+                    csv_path,
+                    row,
+                )
 
-            remaining = end_time - time.monotonic()
+            remaining = (
+                end_time - time.monotonic()
+            )
 
             if remaining > 0:
-                await asyncio.sleep(min(POLL_SECONDS, remaining))
 
-        # A pair passes only if it had fresh data and demonstrated
-        # timestamp advancement or an OHLC update during observation.
+                await asyncio.sleep(
+                    min(
+                        POLL_SECONDS,
+                        remaining,
+                    )
+                )
+
+        # Evaluate each resolved pair.
+
         passing_targets = []
 
         for target, state in summary["targets"].items():
+
             passed = (
                 state["observations"] > 0
                 and state["fresh_observations"] > 0
@@ -650,42 +1304,73 @@ async def run() -> int:
                 )
             )
 
-            state["status"] = "PASS" if passed else "FAIL"
+            state["status"] = (
+                "PASS" if passed else "FAIL"
+            )
 
             if passed:
-                passing_targets.append(target)
 
-        summary["passing_targets"] = passing_targets
+                passing_targets.append(
+                    target
+                )
 
-        # Overall PASS means at least one target demonstrated changing,
-        # fresh candle data. It does not mean all five pairs passed.
+        summary["passing_targets"] = (
+            passing_targets
+        )
+
+        # Overall PASS means at least one pair
+        # demonstrated fresh changing candle data.
+
         summary["overall_status"] = (
             "PASS" if passing_targets else "FAIL"
         )
 
     except Exception as exc:
-        summary["errors"].append(str(exc))
-        logger.exception("diagnostic_failed")
+
+        summary["errors"].append(
+            str(exc)
+        )
+
+        logger.exception(
+            "diagnostic_failed"
+        )
 
     finally:
+
         summary["finished_at_utc"] = utc_now()
-        summary["csv_file"] = str(csv_path)
+
+        summary["csv_file"] = str(
+            csv_path
+        )
 
         if connected:
+
             try:
+
                 await asyncio.wait_for(
                     call_client(iq.close),
                     timeout=20,
                 )
-                logger.info("client_closed")
+
+                logger.info(
+                    "client_closed"
+                )
+
             except Exception as exc:
+
                 summary["errors"].append(
                     f"Client close error: {exc}"
                 )
-                logger.exception("client_close_failed")
+
+                logger.exception(
+                    "client_close_failed"
+                )
 
         summary_path.write_text(
-            json.dumps(summary, indent=2),
+            json.dumps(
+                summary,
+                indent=2,
+            ),
             encoding="utf-8",
         )
 
@@ -694,20 +1379,68 @@ async def run() -> int:
             summary["overall_status"],
         )
 
-        logger.info("summary_file=%s", summary_path)
-        logger.info("csv_file=%s", csv_path)
+        logger.info(
+            "summary_file=%s",
+            summary_path,
+        )
 
-    return 0 if summary["overall_status"] == "PASS" else 2
+        logger.info(
+            "csv_file=%s",
+            csv_path,
+        )
 
+    return (
+        0
+        if summary["overall_status"] == "PASS"
+        else 2
+    )
+
+
+# =========================================================
+# ENTRY POINT
+# =========================================================
 
 if __name__ == "__main__":
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help=(
+            "Run offline parser and candle tests "
+            "without connecting to IQ Option"
+        ),
+    )
+
+    args = parser.parse_args()
+
+    if args.self_test:
+
+        sys.exit(
+            run_self_tests()
+        )
+
     try:
-        exit_code = asyncio.run(run())
+
+        exit_code = asyncio.run(
+            run()
+        )
+
     except KeyboardInterrupt:
-        logger.warning("interrupted")
+
+        logger.warning(
+            "interrupted"
+        )
+
         exit_code = 130
+
     except Exception:
-        logger.exception("fatal_error")
+
+        logger.exception(
+            "fatal_error"
+        )
+
         exit_code = 2
 
     sys.exit(exit_code)
