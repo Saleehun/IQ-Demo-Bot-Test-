@@ -1,0 +1,2 @@
+python -m py_compile iq_otc_targeted_v7_1.py
+python iq_otc_targeted_v7_1.py --self-test
