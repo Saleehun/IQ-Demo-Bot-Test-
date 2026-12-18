@@ -426,21 +426,65 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(m.decide(put_snap(plus_di=30.0, minus_di=10.0)).reason, "DI_DISAGREES")
 
     def test_missing_rejection_candle(self):
-        self.assertEqual(m.decide(snap(low=10.0, high=10.2)).reason, "NO_REJECTION_CANDLE")
-        self.assertEqual(m.decide(snap(open=10.2, close=10.0)).reason, "NO_REJECTION_CANDLE")  # bearish for CALL
+        # CALL needs a long LOWER wick; PUT needs a long UPPER wick
+        self.assertEqual(m.decide(snap(low=10.0, high=10.2)).reason, "NO_REJECTION_CANDLE")     # no wick
         self.assertEqual(m.decide(put_snap(high=10.2, low=10.0)).reason, "NO_REJECTION_CANDLE")
+        self.assertEqual(m.decide(snap(open=10.0, close=10.2, high=10.7, low=10.0)).reason,
+                         "NO_REJECTION_CANDLE")                                                  # upper wick only
+        self.assertEqual(m.decide(put_snap(open=10.2, close=10.0, high=10.2, low=9.5)).reason,
+                         "NO_REJECTION_CANDLE")                                                  # lower wick only
+
+    def test_hammer_shape_rules(self):
+        h = lambda o, c, hi, lo, d="CALL": m.rejection_candle(
+            {"open": o, "close": c, "high": hi, "low": lo}, d)
+        # textbook hammer: small body near the top, long lower wick, tiny upper wick
+        self.assertTrue(h(10.00, 10.20, 10.23, 9.50))
+        # colour is not part of the hammer shape (REJ_REQUIRE_CLOSE_DIRECTION is False)
+        self.assertTrue(h(10.20, 10.00, 10.23, 9.50))
+        # doji-style hammer (zero body)
+        self.assertTrue(h(10.0, 10.0, 10.01, 9.50))
+        # body too large (not "small body")
+        self.assertFalse(h(9.7, 10.2, 10.23, 9.5))
+        # lower wick not long enough (< 60% of range)
+        self.assertFalse(h(10.0, 10.1, 10.15, 9.85))
+        # long upper wick as well (not "little or no" opposite wick)
+        self.assertFalse(h(10.0, 10.1, 10.9, 9.2))
+        # inverted hammer for PUT mirrors the rule on the upper wick
+        self.assertTrue(h(10.2, 10.0, 10.7, 9.97, "PUT"))
+        self.assertFalse(h(10.2, 10.0, 10.23, 9.50, "PUT"))
+        # zero range and unknown direction
+        self.assertFalse(h(1, 1, 1, 1))
+        self.assertFalse(h(10.0, 10.2, 10.23, 9.5, "HOLD"))
+
+    def test_each_hammer_threshold_is_independently_enforced(self):
+        h = lambda o, c, hi, lo: m.rejection_candle({"open": o, "close": c, "high": hi, "low": lo}, "CALL")
+        # reference: a valid hammer on a 1.0-range candle
+        self.assertTrue(h(9.85, 9.92, 10.0, 9.0))
+        # wick >= 2 x body fails ONLY (wick .62 < 2 x .33, everything else fine)
+        self.assertFalse(h(9.62, 9.95, 10.0, 9.0))
+        # opposite wick too long ONLY (upper .30)
+        self.assertFalse(h(9.62, 9.72, 10.0, 9.0))
+        # wick < 60% of range ONLY (wick .55/.99, body .25, upper .19)
+        self.assertFalse(h(9.55, 9.80, 9.99, 9.0))
+        # body > 1/3 of range (also breaks the wick rule; shape clearly not a hammer)
+        self.assertFalse(h(9.4, 9.9, 10.0, 9.0))
+
+    def test_directional_close_switch(self):
+        bearish_hammer = {"open": 10.2, "close": 10.0, "high": 10.23, "low": 9.5}
+        self.assertTrue(m.rejection_candle(bearish_hammer, "CALL"))
+        old = m.REJ_REQUIRE_CLOSE_DIRECTION
+        m.REJ_REQUIRE_CLOSE_DIRECTION = True
+        try:
+            self.assertFalse(m.rejection_candle(bearish_hammer, "CALL"))
+        finally:
+            m.REJ_REQUIRE_CLOSE_DIRECTION = old
 
     def test_nan_inputs_insufficient(self):
         self.assertEqual(m.decide(snap(rsi14=float("nan"))).reason, "INSUFFICIENT_HISTORY")
         self.assertEqual(m.decide(snap(adx_hist=(float("nan"), 1, 2, 3))).reason, "INSUFFICIENT_HISTORY")
 
-    def test_rejection_candle_examples(self):
-        self.assertTrue(m.rejection_candle({"open": 10.0, "close": 10.2, "high": 10.23, "low": 9.5}, "CALL"))
-        self.assertTrue(m.rejection_candle({"open": 10.2, "close": 10.0, "high": 10.7, "low": 9.97}, "PUT"))
-        self.assertFalse(m.rejection_candle({"open": 1, "close": 1, "high": 1, "low": 1}, "CALL"))
-
     def test_end_to_end_call_and_put_through_pipeline(self):
-        for seed, drift, idx, want in ((3, 0.00004, 119, "CALL"), (3, -0.00004, 143, "PUT")):
+        for seed, drift, idx, want in ((3, 0.00004, 135, "CALL"), (5, -0.00004, 147, "PUT")):
             rows = gen_rows(seed, drift)[:idx + 1]
             res = m.process_cycle(rows, now_after(rows), "EURUSD_OTC", m.PairState())
             self.assertEqual(res.status, "SIGNAL", res.reason)
@@ -458,7 +502,7 @@ class StrategyTests(unittest.TestCase):
             self.assertEqual(res.signal.note, "DRY_SIGNAL_ONLY_NO_ORDER")
 
     def test_signal_is_only_on_closed_candle(self):
-        rows = gen_rows(3, 0.00004)[:120]
+        rows = gen_rows(3, 0.00004)[:136]
         forming_now = rows[-1]["from_time"] + 20      # signal candle still forming
         res = m.process_cycle(rows, forming_now, "EURUSD_OTC", m.PairState())
         self.assertNotEqual(res.status, "SIGNAL")     # evaluates the previous closed candle instead
@@ -468,7 +512,7 @@ class StrategyTests(unittest.TestCase):
 # ---------------------------------------------------------------- duplicates / active
 class DuplicateTests(unittest.TestCase):
     def setUp(self):
-        self.rows = gen_rows(3, 0.00004)[:120]
+        self.rows = gen_rows(3, 0.00004)[:136]
         self.now = now_after(self.rows)
 
     def test_same_candle_not_reevaluated(self):
@@ -601,6 +645,40 @@ class CatalogueTests(unittest.TestCase):
             m.resolve_otc_active_id({}, "EURUSD_OTC")
         with self.assertRaises(m.CatalogueError):
             m.resolve_otc_active_id({1: {"ticker": "EURUSD"}}, "EURUSD")
+
+
+
+class LiveEvidenceShapeTests(unittest.TestCase):
+    """Shapes observed in the real GitHub poll run of 2026-12-18 (EURUSD_OTC, myiq 0.1.3)."""
+
+    def test_real_candle_fields_normalize_to_correct_2026_dates(self):
+        @dataclass
+        class Candle:               # same field names/types as the logged RAW_SHAPE
+            id: int
+            from_time: int
+            to_time: int
+            open: float
+            close: float
+            min: float
+            max: float
+            volume: float
+        start = 1_797_627_180  # 2026-12-18T20:53:00Z area, multiple of 60
+        start -= start % 60
+        raw = [Candle(900_000 + i, start + i * 60, start + i * 60 + 60, 1.0750, 1.0751, 1.0749, 1.0752, 0.0)
+               for i in range(150)]
+        cs = m.normalize_candles(raw)
+        self.assertEqual(len(cs), 150)
+        self.assertTrue(m.iso_utc(cs[0].ts).startswith("2026-12-"))
+        self.assertFalse(any(m.iso_utc(c.ts).startswith("1970") for c in cs))
+        self.assertEqual(cs[0].to_ts - cs[0].ts, 60)
+
+    def test_real_catalogue_entry_shape_resolves_id_76(self):
+        entry = {"enabled": True, "image": "x", "is_open": True, "market_open": True,
+                 "name": "front.EURUSD-OTC", "profit_percent": 84, "schedule": [], "suspended": False,
+                 "ticker": "EURUSD-OTC"}
+        info = m.resolve_otc_instrument({76: entry, 1: dict(entry, ticker="EURUSD", name="front.EURUSD")},
+                                        "EURUSD_OTC")
+        self.assertEqual((info["active_id"], info["open_status"]), (76, True))
 
 
 # ---------------------------------------------------------------- safety
@@ -738,7 +816,7 @@ def poll_args(tmp, cycles=3, **kw):
 
 class ReliabilityTests(unittest.TestCase):
     def run_poll(self, broker_factory, cycles=3, clock_start=None, **kw):
-        rows = gen_rows(3, 0.00004)[:120]
+        rows = gen_rows(3, 0.00004)[:136]
         start = clock_start if clock_start is not None else rows[-1]["from_time"] + 65
         clock = self.clock = Clock(start)
         tmp = tempfile.mkdtemp()
@@ -750,7 +828,7 @@ class ReliabilityTests(unittest.TestCase):
         return code, summary, "\n".join(cm.output), Path(tmp)
 
     def good_rows(self):
-        return gen_rows(3, 0.00004)[:120]
+        return gen_rows(3, 0.00004)[:136]
 
     def test_happy_path_signal_then_duplicate_and_no_orders(self):
         rows = self.good_rows()
@@ -815,7 +893,7 @@ class ReliabilityTests(unittest.TestCase):
         def factory():
             def fresh():   # same values, timestamps re-based to the (advancing) fake clock
                 last_open = (int(self.clock.t) // 60 - 1) * 60
-                return gen_rows(3, 0.00004)[:120] and gen_rows(3, 0.00004, n=120, start=last_open - 119 * 60)
+                return gen_rows(3, 0.00004, n=136, start=last_open - 135 * 60)
             b = FakeBroker(fetch_script=[TimeoutError("t1"), TimeoutError("t2")] if not brokers else [fresh])
             brokers.append(b)
             return b
