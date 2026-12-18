@@ -52,12 +52,15 @@ CALL_RSI = (50.0, 70.0)
 PUT_RSI = (30.0, 50.0)
 ADX_RISE_MIN = 2                  # rising in >= 2 of the last 3 comparisons
 
-# Rejection-candle parameters. The specification text says only
-# "full-back rejection candle confirmation"; the wick rule below is the
-# interpretation carried over from the preliminary package. It is an
-# ASSUMPTION (see FINAL_AUDIT_REPORT.md), exposed here so it is explicit.
-REJ_WICK_BODY_MULT = 1.5
-REJ_WICK_SPAN_FRAC = 0.35
+# Rejection candle = HAMMER shape (user definition: "small body, long wick").
+# CALL: hammer (long LOWER wick). PUT: inverted hammer / shooting star (long UPPER wick).
+# The numeric thresholds are conventional textbook values chosen by the implementer,
+# not given in the specification; they are explicit constants so they can be reviewed.
+REJ_MAX_BODY_FRAC = 1.0 / 3.0        # body <= 1/3 of the candle range ("small body")
+REJ_WICK_BODY_MULT = 2.0             # long wick >= 2 x body
+REJ_MIN_WICK_RANGE_FRAC = 0.60       # long wick >= 60% of the candle range
+REJ_MAX_OPPOSITE_WICK_FRAC = 0.20    # opposite wick <= 20% of range ("little or no")
+REJ_REQUIRE_CLOSE_DIRECTION = False  # True would also demand close>open (CALL) / close<open (PUT)
 
 # Data-quality constants
 MIN_CONTIGUOUS_CANDLES = 100      # warm-up: EMA50 + ADX14 need convergence room
@@ -598,7 +601,11 @@ def compute_indicators(candles: list) -> dict:
 # Strategy
 # --------------------------------------------------------------------------
 def rejection_candle(row: Any, direction: str) -> bool:
-    """Wick-rejection interpretation (ASSUMPTION - see report). row: mapping with open/high/low/close."""
+    """Hammer-shape rejection candle. row: mapping with open/high/low/close.
+
+    CALL needs a hammer (long lower wick); PUT needs an inverted hammer (long upper wick).
+    Shape rules: small body, long dominant wick, little or no opposite wick.
+    """
     o, h, l, c = (float(row[k]) for k in ("open", "high", "low", "close"))
     span = h - l
     if span <= 0:
@@ -607,10 +614,19 @@ def rejection_candle(row: Any, direction: str) -> bool:
     lower = min(o, c) - l
     upper = h - max(o, c)
     if direction == "CALL":
-        return c > o and lower >= max(body * REJ_WICK_BODY_MULT, span * REJ_WICK_SPAN_FRAC)
-    if direction == "PUT":
-        return c < o and upper >= max(body * REJ_WICK_BODY_MULT, span * REJ_WICK_SPAN_FRAC)
-    return False
+        long_wick, other_wick = lower, upper
+        direction_ok = c > o
+    elif direction == "PUT":
+        long_wick, other_wick = upper, lower
+        direction_ok = c < o
+    else:
+        return False
+    if REJ_REQUIRE_CLOSE_DIRECTION and not direction_ok:
+        return False
+    return (body <= span * REJ_MAX_BODY_FRAC
+            and long_wick >= body * REJ_WICK_BODY_MULT
+            and long_wick >= span * REJ_MIN_WICK_RANGE_FRAC
+            and other_wick <= span * REJ_MAX_OPPOSITE_WICK_FRAC)
 
 
 def decide(s: Snapshot) -> Decision:
@@ -830,14 +846,18 @@ class ReadOnlyIQ:
             errors.append(f"import myiq: {type(exc).__name__}")
         if callable(helper):
             try:
-                return await _await(helper(self._c, instrument_type=kind), CONNECT_TIMEOUT,
-                                    "get_all_actives_status()")
+                result = await _await(helper(self._c, instrument_type=kind), CONNECT_TIMEOUT,
+                                      "get_all_actives_status()")
+                LOG.info("CATALOGUE_SOURCE get_all_actives_status(instrument_type=%r)", kind)
+                return result
             except Exception as exc:
                 errors.append(f"get_all_actives_status: {type(exc).__name__}")
         method = getattr(self._c, "get_actives", None)
         if callable(method):
             try:
-                return await _await(method(kind), CONNECT_TIMEOUT, "get_actives()")
+                result = await _await(method(kind), CONNECT_TIMEOUT, "get_actives()")
+                LOG.info("CATALOGUE_SOURCE get_actives(%r)", kind)
+                return result
             except Exception as exc:
                 errors.append(f"get_actives: {type(exc).__name__}")
         raise CatalogueError("No catalogue method succeeded: " + "; ".join(errors or ["none available"]))
@@ -881,6 +901,10 @@ def describe_raw_shape(raw: Any, now: float) -> dict:
                 shape["last_open_utc"] = iso_utc(ts)
                 shape["last_open_age_s"] = round(now - ts, 1)
                 shape["last_raw_candle_still_forming"] = ts + TIMEFRAME_SECONDS > now
+                for end_key in END_TIME_FIELDS:
+                    if end_key in last and last[end_key] is not None:
+                        shape["last_end_minus_open_s"] = round(epoch_seconds(last[end_key]) - ts, 1)
+                        break
                 break
     except Exception as exc:
         shape["describe_error"] = f"{type(exc).__name__}: {exc}"
@@ -1038,12 +1062,12 @@ async def run_poll(args: Any, client_factory: Optional[Callable[[], Any]] = None
             try:
                 raw = await client.fetch_candles(instrument["active_id"], args.limit)
                 now = clock()
-                if cycle == 1 or "raw_shape" not in summary:
-                    summary["raw_shape"] = describe_raw_shape(raw, now)
-                    LOG.info("RAW_SHAPE %s", json.dumps(summary["raw_shape"], default=str))
-                else:
-                    last_shape = describe_raw_shape(raw, now)
-                    key = "forming_last_candle_cycles" if last_shape.get("last_raw_candle_still_forming") \
+                shape = describe_raw_shape(raw, now)
+                if "raw_shape" not in summary:
+                    summary["raw_shape"] = shape
+                    LOG.info("RAW_SHAPE %s", json.dumps(shape, default=str))
+                if "last_raw_candle_still_forming" in shape:
+                    key = "forming_last_candle_cycles" if shape["last_raw_candle_still_forming"] \
                         else "closed_last_candle_cycles"
                     summary[key] += 1
                 result = process_cycle(raw, now, args.pair, state)
