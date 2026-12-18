@@ -1,0 +1,1175 @@
+#!/usr/bin/env python3
+"""IQ OTC Trend Rider - final consolidated READ-ONLY DRY implementation.
+
+SAFETY CONTRACT
+  * This program never places, modifies or closes orders (real or demo).
+  * The only broker calls reachable from this file are start(), close(),
+    catalogue lookup and fetch_candles(), through the ReadOnlyIQ allow-list
+    facade below. Any other attribute of the broker client raises
+    AttributeError, so an order method cannot be reached by accident.
+  * Stake/payout figures are used only in simulated arithmetic.
+  * No stake changes of any kind exist in this program.
+
+Modes
+  inspect  record the installed myiq API (signatures, Candle fields). No login.
+  offline  run the strategy over a local candle CSV (simulated proxy ledger).
+  poll     read-only live candle polling, DRY signals only, no orders.
+
+Standard library only (plus myiq for inspect/poll). Python 3.12.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import csv
+import datetime as _dt
+import inspect
+import json
+import logging
+import math
+import os
+import re
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping, Optional
+
+VERSION = "2.0.0-final-dry"
+LOG = logging.getLogger("iq_otc_trend_rider")
+
+# --------------------------------------------------------------------------
+# Strategy / market constants (from the written specification)
+# --------------------------------------------------------------------------
+PAYOUT = 0.84
+STAKE = 1.00                      # fixed reference stake, simulation only
+BREAK_EVEN_WIN_RATE = 1.0 / (1.0 + PAYOUT)   # ~0.5435
+TIMEFRAME_SECONDS = 60            # M1
+EXPIRY_SECONDS = 120              # 2 minutes
+EXPIRY_CANDLES = EXPIRY_SECONDS // TIMEFRAME_SECONDS
+ADX_MIN = 20.0
+CALL_RSI = (50.0, 70.0)
+PUT_RSI = (30.0, 50.0)
+ADX_RISE_MIN = 2                  # rising in >= 2 of the last 3 comparisons
+
+# Rejection-candle parameters. The specification text says only
+# "full-back rejection candle confirmation"; the wick rule below is the
+# interpretation carried over from the preliminary package. It is an
+# ASSUMPTION (see FINAL_AUDIT_REPORT.md), exposed here so it is explicit.
+REJ_WICK_BODY_MULT = 1.5
+REJ_WICK_SPAN_FRAC = 0.35
+
+# Data-quality constants
+MIN_CONTIGUOUS_CANDLES = 100      # warm-up: EMA50 + ADX14 need convergence room
+CLOSE_MARGIN_SECONDS = 1.0        # candle counts as closed only after open+60+margin
+MAX_CLOSE_LAG_SECONDS = 90.0      # newest closed candle older than this = stale
+FUTURE_TOLERANCE_SECONDS = 5.0
+FROZEN_TAIL = 5                   # identical flat candles in a row = frozen feed
+
+# Runtime constants
+CONNECT_TIMEOUT = 60
+CANDLE_TIMEOUT = 45
+CLOSE_TIMEOUT = 15
+RECONNECT_AFTER_FAILURES = 2
+MAX_RECONNECTS = 3
+ALLOWED_PAIRS = ("EURUSD_OTC", "GBPUSD_OTC", "USDJPY_OTC", "AUDUSD_OTC", "EURJPY_OTC")
+# Historical evidence only (earlier realtime verification run). Used for a
+# WARNING if the resolved ID differs, never for resolution itself.
+HISTORICAL_OTC_IDS = {
+    "EURUSD_OTC": 76, "GBPUSD_OTC": 81, "USDJPY_OTC": 85,
+    "AUDUSD_OTC": 2111, "EURJPY_OTC": 79,
+}
+NAN = float("nan")
+
+
+# --------------------------------------------------------------------------
+# Errors (categories appear in logs so failures are distinguishable)
+# --------------------------------------------------------------------------
+class DataError(ValueError):
+    category = "DATA"
+
+
+class MalformedDataError(DataError):
+    category = "MALFORMED"
+
+
+class SessionGapError(DataError):
+    category = "SESSION_GAP"
+
+
+class InsufficientHistoryError(DataError):
+    category = "INSUFFICIENT_HISTORY"
+
+
+class StaleDataError(DataError):
+    category = "STALE"
+
+
+class FutureDataError(DataError):
+    category = "FUTURE"
+
+
+class FrozenFeedError(DataError):
+    category = "FROZEN_FEED"
+
+
+class EmptyResponseError(DataError):
+    category = "EMPTY"
+
+
+class CatalogueError(ValueError):
+    category = "CATALOGUE"
+
+
+# --------------------------------------------------------------------------
+# Data classes
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Candle:
+    ts: int                      # candle OPEN time, UTC epoch seconds
+    open: float
+    high: float
+    low: float
+    close: float
+    to_ts: Optional[int] = None  # candle end time if the API supplied one
+
+
+@dataclass(frozen=True)
+class Gap:
+    after_ts: int
+    resume_ts: int
+    missing_minutes: int
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    ts: int
+    open: float
+    high: float
+    low: float
+    close: float
+    ema20: float
+    ema50: float
+    rsi14: float
+    adx_hist: tuple              # last 4 ADX values, oldest first
+    plus_di: float
+    minus_di: float
+
+
+@dataclass(frozen=True)
+class Decision:
+    direction: Optional[str]     # "CALL" / "PUT" / None
+    reason: str                  # "SIGNAL" or the first failed condition
+
+
+@dataclass(frozen=True)
+class Signal:
+    pair: str
+    candle_open_utc: str
+    candle_close_utc: str
+    direction: str
+    close_price: float
+    ema20: float
+    ema50: float
+    rsi14: float
+    adx14: float
+    plus_di: float
+    minus_di: float
+    sim_entry_utc: str
+    sim_expiry_utc: str
+    stake_usd: float
+    payout_rate: float
+    note: str = "DRY_SIGNAL_ONLY_NO_ORDER"
+
+
+@dataclass
+class PairState:
+    last_ts: Optional[int] = None
+    active_until: float = 0.0
+    emitted: set = field(default_factory=set)
+
+
+@dataclass
+class CycleResult:
+    status: str                  # SIGNAL / NO_SIGNAL / DUPLICATE_SUPPRESSED / ACTIVE_SIGNAL_BLOCK
+    reason: str
+    signal: Optional[Signal]
+    info: dict
+
+
+# --------------------------------------------------------------------------
+# Timestamp handling
+# --------------------------------------------------------------------------
+_NUMERIC_RE = re.compile(r"^[+-]?\d+(\.\d+)?$")
+_MIN_EPOCH = 946684800      # 2000-01-01
+_MAX_EPOCH = 4102444800     # 2100-01-01
+
+
+def epoch_seconds(value: Any) -> float:
+    """Convert an explicit timestamp to UTC epoch seconds, or raise.
+
+    Accepts epoch seconds / ms / us / ns (magnitude identifies the unit),
+    aware datetimes, and ISO-8601 strings with an explicit offset. Rejects
+    None, bool, NaN, naive datetimes/strings and anything outside 2000-2100,
+    which is what stops small integers (IDs) becoming 1970 dates.
+    """
+    if value is None or isinstance(value, bool):
+        raise MalformedDataError("Null/boolean is not a valid candle timestamp")
+    if isinstance(value, str):
+        text = value.strip()
+        if _NUMERIC_RE.match(text):
+            value = float(text)
+        else:
+            try:
+                dt = _dt.datetime.fromisoformat(text)
+            except ValueError as exc:
+                raise MalformedDataError(f"Unparseable timestamp string: {value!r}") from exc
+            value = dt
+    if isinstance(value, _dt.datetime):
+        if value.tzinfo is None:
+            raise MalformedDataError(f"Ambiguous timezone-naive timestamp rejected: {value!r}")
+        seconds = value.timestamp()
+    elif isinstance(value, (int, float)):
+        x = float(value)
+        if not math.isfinite(x):
+            raise MalformedDataError("Timestamp is not finite")
+        magnitude = abs(x)
+        if magnitude >= 1e17:
+            x /= 1e9
+        elif magnitude >= 1e14:
+            x /= 1e6
+        elif magnitude >= 1e11:
+            x /= 1e3
+        seconds = x
+    else:
+        raise MalformedDataError(f"Unsupported timestamp type: {type(value).__name__}")
+    if not _MIN_EPOCH <= seconds <= _MAX_EPOCH:
+        raise MalformedDataError(f"Timestamp outside supported 2000-2100 range: {value!r}")
+    return float(seconds)
+
+
+def iso_utc(ts: float) -> str:
+    return _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).isoformat()
+
+
+# --------------------------------------------------------------------------
+# Candle normalisation and integrity
+# --------------------------------------------------------------------------
+OPEN_TIME_FIELDS = ("from_time", "from", "from_", "open_time", "time", "t")
+END_TIME_FIELDS = ("to_time", "to")
+OPEN_FIELDS = ("open", "o")
+HIGH_FIELDS = ("high", "max", "h")
+LOW_FIELDS = ("low", "min", "l")
+CLOSE_FIELDS = ("close", "c")
+
+
+def record_mapping(item: Any) -> dict:
+    if isinstance(item, Mapping):
+        return dict(item)
+    for name in ("model_dump", "dict", "_asdict"):
+        method = getattr(item, name, None)
+        if callable(method):
+            result = method()
+            if isinstance(result, Mapping):
+                return dict(result)
+    if hasattr(item, "__dict__"):
+        return dict(vars(item))
+    raise MalformedDataError(f"Unsupported candle record type: {type(item).__name__}")
+
+
+def _pick(rec: Mapping, names: Iterable[str], label: str, convert: Callable[[Any], float]) -> Optional[float]:
+    """Return the single agreed value among alias fields, or None if absent."""
+    values = []
+    for name in names:
+        if name in rec and rec[name] is not None:
+            values.append((name, convert(rec[name])))
+    if not values:
+        return None
+    first = values[0][1]
+    for name, val in values[1:]:
+        if val != first:
+            raise MalformedDataError(f"Ambiguous {label}: fields {[n for n, _ in values]} disagree")
+    return first
+
+
+def _to_price(value: Any) -> float:
+    if isinstance(value, bool) or value is None:
+        raise MalformedDataError("Null/boolean price")
+    try:
+        x = float(value)
+    except (TypeError, ValueError) as exc:
+        raise MalformedDataError(f"Non-numeric price: {value!r}") from exc
+    if not math.isfinite(x):
+        raise MalformedDataError("Non-finite price")
+    return x
+
+
+def _candle_from_record(rec: Mapping, index: int) -> Candle:
+    ts = _pick(rec, OPEN_TIME_FIELDS, "candle open timestamp", epoch_seconds)
+    if ts is None:
+        raise MalformedDataError(
+            "Missing explicit candle timestamp (expected from_time/from/from_/open_time/time/t). "
+            "Candle IDs are never interpreted as timestamps."
+        )
+    end = _pick(rec, END_TIME_FIELDS, "candle end timestamp", epoch_seconds)
+    prices = {}
+    for label, names in (("open", OPEN_FIELDS), ("high", HIGH_FIELDS),
+                         ("low", LOW_FIELDS), ("close", CLOSE_FIELDS)):
+        value = _pick(rec, names, f"{label} price", _to_price)
+        if value is None:
+            raise MalformedDataError(f"Candle #{index} missing required field: {label}")
+        prices[label] = value
+    o, h, l, c = prices["open"], prices["high"], prices["low"], prices["close"]
+    if min(o, h, l, c) <= 0:
+        raise MalformedDataError(f"Candle #{index}: OHLC prices must be positive")
+    if l > min(o, c) or h < max(o, c) or l > h:
+        raise MalformedDataError(f"Candle #{index}: inconsistent OHLC (o={o} h={h} l={l} c={c})")
+    if ts != int(ts):
+        raise MalformedDataError(f"Candle #{index}: timestamp {ts} is not whole seconds")
+    ts_i = int(ts)
+    if ts_i % TIMEFRAME_SECONDS != 0:
+        raise MalformedDataError(f"Candle #{index}: open time {ts_i} is not on a 60s boundary")
+    end_i = None
+    if end is not None:
+        end_i = int(end)
+        duration = end_i - ts_i
+        if not 0 < duration <= TIMEFRAME_SECONDS:
+            raise MalformedDataError(
+                f"Candle #{index}: end-start duration {duration}s is not a valid M1 candle")
+    return Candle(ts_i, o, h, l, c, end_i)
+
+
+def normalize_candles(raw: Any) -> list:
+    """Normalise a broker candle response to a strictly validated Candle list."""
+    if inspect.isawaitable(raw):
+        raise TypeError("Candle response is awaitable; await fetch_candles() first")
+    if raw is None:
+        raise EmptyResponseError("Candle response is None")
+    if not isinstance(raw, (list, tuple)):
+        raise MalformedDataError(f"Expected list/tuple of candles, got {type(raw).__name__}")
+    if len(raw) == 0:
+        raise EmptyResponseError("Empty candle response")
+    candles = [_candle_from_record(record_mapping(item), i) for i, item in enumerate(raw)]
+    stamps = [c.ts for c in candles]
+    if len(set(stamps)) != len(stamps):
+        raise MalformedDataError("Duplicate candle timestamps detected")
+    if any(b <= a for a, b in zip(stamps, stamps[1:])):
+        raise MalformedDataError("Candle timestamps are not strictly chronological")
+    return candles
+
+
+def split_runs(candles: list) -> tuple:
+    """Split into contiguous M1 runs. Returns (runs, gaps)."""
+    runs, gaps = [], []
+    current = [candles[0]]
+    for prev, cur in zip(candles, candles[1:]):
+        delta = cur.ts - prev.ts
+        if delta == TIMEFRAME_SECONDS:
+            current.append(cur)
+        else:
+            gaps.append(Gap(prev.ts, cur.ts, delta // TIMEFRAME_SECONDS - 1))
+            runs.append(current)
+            current = [cur]
+    runs.append(current)
+    return runs, gaps
+
+
+def closed_candles(candles: list, now: float) -> list:
+    """Candles whose 60s interval has fully elapsed (time-based, not positional)."""
+    return [c for c in candles if c.ts + TIMEFRAME_SECONDS + CLOSE_MARGIN_SECONDS <= now]
+
+
+def check_not_future(candles: list, now: float) -> None:
+    ahead = candles[-1].ts - now
+    if ahead > FUTURE_TOLERANCE_SECONDS:
+        raise FutureDataError(f"Latest candle open time is in the future by {ahead:.1f}s")
+
+
+def check_fresh(closed: list, now: float) -> float:
+    if not closed:
+        raise StaleDataError("No closed candle available (only a forming candle, or none)")
+    lag = now - (closed[-1].ts + TIMEFRAME_SECONDS)
+    if lag > MAX_CLOSE_LAG_SECONDS:
+        raise StaleDataError(
+            f"Latest closed candle is stale: closed {lag:.1f}s ago (maximum {MAX_CLOSE_LAG_SECONDS:.0f}s)")
+    return lag
+
+
+def check_not_frozen(run: list) -> None:
+    tail = run[-FROZEN_TAIL:]
+    if len(tail) == FROZEN_TAIL and all(
+            c.open == c.high == c.low == c.close == tail[0].close for c in tail):
+        raise FrozenFeedError(f"Last {FROZEN_TAIL} candles are identical flat prices (frozen feed)")
+
+
+# --------------------------------------------------------------------------
+# Catalogue resolution
+# --------------------------------------------------------------------------
+NAME_KEYS = ("name", "ticker", "symbol", "active_name", "instrument_name")
+ID_KEYS = ("active_id", "activeId", "instrument_id", "instrumentId", "id")
+OPEN_FLAG_KEYS = ("is_open", "open", "market_open", "enabled")
+
+
+def _norm_name(text: str) -> str:
+    t = text.strip().lower()
+    if t.startswith("front."):
+        t = t[len("front."):]
+    return re.sub(r"[^a-z0-9]", "", t)
+
+
+def _as_mapping(node: Any) -> Optional[dict]:
+    if isinstance(node, Mapping):
+        return dict(node)
+    if isinstance(node, (str, bytes, int, float, bool, list, tuple)) or node is None:
+        return None
+    try:
+        return record_mapping(node)
+    except Exception:
+        return None
+
+
+def _walk(node: Any, parent_key: Optional[str] = None, depth: int = 0):
+    if depth > 8:
+        return
+    if isinstance(node, (list, tuple)):
+        for child in node:
+            yield from _walk(child, None, depth + 1)
+        return
+    mapping = _as_mapping(node)
+    if mapping is None:
+        return
+    yield parent_key, mapping
+    for key, value in mapping.items():
+        if isinstance(value, (list, tuple)) or _as_mapping(value) is not None:
+            yield from _walk(value, str(key), depth + 1)
+
+
+def resolve_otc_instrument(catalogue: Any, pair: str) -> dict:
+    """Resolve an EXACT OTC symbol in the catalogue. Never guesses.
+
+    Handles: dict keyed by active ID -> info dict (documented myiq shape),
+    list of dicts, wrapper dicts, and pydantic-like objects.
+    Raises CatalogueError when missing, ambiguous, or reported closed.
+    """
+    if catalogue is None or (hasattr(catalogue, "__len__") and len(catalogue) == 0):
+        raise CatalogueError("Catalogue is empty")
+    target = _norm_name(pair)
+    if not target.endswith("otc"):
+        raise CatalogueError(f"{pair} is not an OTC symbol")
+    found: dict = {}
+    for parent_key, mapping in _walk(catalogue):
+        names = [mapping[k] for k in NAME_KEYS if isinstance(mapping.get(k), str)]
+        if any(_norm_name(n) == target for n in names):
+            explicit = next((mapping[k] for k in ID_KEYS
+                             if mapping.get(k) is not None
+                             and not isinstance(mapping[k], (bool, dict, list, tuple))), None)
+            keyed = parent_key if (parent_key is not None and str(parent_key).isdigit()) else None
+            if explicit is not None and keyed is not None and str(explicit) != str(keyed):
+                raise CatalogueError(f"Ambiguous catalogue entry for {pair}: id field {explicit} vs key {keyed}")
+            ident = explicit if explicit is not None else keyed
+            if ident is not None:
+                found[str(ident)] = mapping
+        # name -> id style:  {"EURUSD-OTC": 76}
+        for key, value in mapping.items():
+            if (_norm_name(str(key)) == target and not isinstance(value, (bool, dict, list, tuple))
+                    and str(value).isdigit()):
+                found.setdefault(str(value), {})
+    if not found:
+        raise CatalogueError(f"{pair} not found in current catalogue (instrument may be unavailable)")
+    if len(found) != 1:
+        raise CatalogueError(f"Ambiguous catalogue IDs for {pair}: {sorted(found)}")
+    ident, entry = next(iter(found.items()))
+    try:
+        active_id = int(ident)
+    except ValueError as exc:
+        raise CatalogueError(f"Non-numeric active ID for {pair}: {ident!r}") from exc
+    if active_id <= 0:
+        raise CatalogueError(f"Invalid active ID for {pair}: {active_id}")
+    open_status = None
+    for key in OPEN_FLAG_KEYS:
+        if isinstance(entry.get(key), bool):
+            open_status = entry[key]
+            break
+    if entry.get("suspended") is True:
+        open_status = False
+    if open_status is False:
+        raise CatalogueError(f"{pair} (id {active_id}) is reported closed/suspended in the catalogue")
+    return {"pair": pair, "active_id": active_id, "open_status": open_status,
+            "entry_keys": sorted(str(k) for k in entry)}
+
+
+def resolve_otc_active_id(catalogue: Any, pair: str) -> int:
+    return resolve_otc_instrument(catalogue, pair)["active_id"]
+
+
+# --------------------------------------------------------------------------
+# Indicators (Wilder / standard definitions, pure Python, causal)
+# --------------------------------------------------------------------------
+def ema(values: list, period: int) -> list:
+    """EMA seeded with the SMA of the first `period` values (first value at index period-1)."""
+    out = [NAN] * len(values)
+    if len(values) < period:
+        return out
+    prev = sum(values[:period]) / period
+    out[period - 1] = prev
+    k = 2.0 / (period + 1)
+    for i in range(period, len(values)):
+        prev = values[i] * k + prev * (1.0 - k)
+        out[i] = prev
+    return out
+
+
+def _rsi_value(avg_gain: float, avg_loss: float) -> float:
+    if avg_loss == 0:
+        return 100.0 if avg_gain > 0 else 50.0
+    return 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+
+
+def rsi(close: list, period: int = 14) -> list:
+    """Wilder RSI. First value at index `period`."""
+    n = len(close)
+    out = [NAN] * n
+    if n <= period:
+        return out
+    avg_gain = sum(max(close[i] - close[i - 1], 0.0) for i in range(1, period + 1)) / period
+    avg_loss = sum(max(close[i - 1] - close[i], 0.0) for i in range(1, period + 1)) / period
+    out[period] = _rsi_value(avg_gain, avg_loss)
+    for i in range(period + 1, n):
+        change = close[i] - close[i - 1]
+        avg_gain = (avg_gain * (period - 1) + max(change, 0.0)) / period
+        avg_loss = (avg_loss * (period - 1) + max(-change, 0.0)) / period
+        out[i] = _rsi_value(avg_gain, avg_loss)
+    return out
+
+
+def adx_di(high: list, low: list, close: list, period: int = 14) -> tuple:
+    """Wilder ADX with +DI/-DI. Returns (plus_di, minus_di, adx).
+
+    +DI/-DI first value at index `period`; ADX first value at index 2*period-1.
+    """
+    n = len(close)
+    pdi, mdi, adx = [NAN] * n, [NAN] * n, [NAN] * n
+    if n < 2 * period:
+        return pdi, mdi, adx
+    tr = [0.0] * n
+    pdm = [0.0] * n
+    mdm = [0.0] * n
+    for i in range(1, n):
+        up = high[i] - high[i - 1]
+        down = low[i - 1] - low[i]
+        pdm[i] = up if (up > down and up > 0) else 0.0
+        mdm[i] = down if (down > up and down > 0) else 0.0
+        tr[i] = max(high[i] - low[i], abs(high[i] - close[i - 1]), abs(low[i] - close[i - 1]))
+    s_tr = sum(tr[1:period + 1])
+    s_p = sum(pdm[1:period + 1])
+    s_m = sum(mdm[1:period + 1])
+    dx = [NAN] * n
+    for i in range(period, n):
+        if i > period:
+            s_tr = s_tr - s_tr / period + tr[i]
+            s_p = s_p - s_p / period + pdm[i]
+            s_m = s_m - s_m / period + mdm[i]
+        if s_tr > 0:
+            pdi[i] = 100.0 * s_p / s_tr
+            mdi[i] = 100.0 * s_m / s_tr
+            total = pdi[i] + mdi[i]
+            dx[i] = 100.0 * abs(pdi[i] - mdi[i]) / total if total > 0 else 0.0
+    seed = dx[period:2 * period]
+    if all(not math.isnan(v) for v in seed):
+        adx[2 * period - 1] = sum(seed) / period
+        for i in range(2 * period, n):
+            if math.isnan(dx[i]) or math.isnan(adx[i - 1]):
+                adx[i] = NAN
+            else:
+                adx[i] = (adx[i - 1] * (period - 1) + dx[i]) / period
+    return pdi, mdi, adx
+
+
+def compute_indicators(candles: list) -> dict:
+    close = [c.close for c in candles]
+    high = [c.high for c in candles]
+    low = [c.low for c in candles]
+    pdi, mdi, adx = adx_di(high, low, close, 14)
+    return {"ema20": ema(close, 20), "ema50": ema(close, 50), "rsi14": rsi(close, 14),
+            "plus_di": pdi, "minus_di": mdi, "adx14": adx}
+
+
+# --------------------------------------------------------------------------
+# Strategy
+# --------------------------------------------------------------------------
+def rejection_candle(row: Any, direction: str) -> bool:
+    """Wick-rejection interpretation (ASSUMPTION - see report). row: mapping with open/high/low/close."""
+    o, h, l, c = (float(row[k]) for k in ("open", "high", "low", "close"))
+    span = h - l
+    if span <= 0:
+        return False
+    body = abs(c - o)
+    lower = min(o, c) - l
+    upper = h - max(o, c)
+    if direction == "CALL":
+        return c > o and lower >= max(body * REJ_WICK_BODY_MULT, span * REJ_WICK_SPAN_FRAC)
+    if direction == "PUT":
+        return c < o and upper >= max(body * REJ_WICK_BODY_MULT, span * REJ_WICK_SPAN_FRAC)
+    return False
+
+
+def decide(s: Snapshot) -> Decision:
+    """Apply every mandatory condition; report the first one that fails."""
+    needed = [s.ema20, s.ema50, s.rsi14, s.plus_di, s.minus_di, *s.adx_hist]
+    if len(s.adx_hist) != 4 or any(math.isnan(v) for v in needed):
+        return Decision(None, "INSUFFICIENT_HISTORY")
+    if s.ema20 == s.ema50:
+        return Decision(None, "NO_TREND")
+    direction = "CALL" if s.ema20 > s.ema50 else "PUT"
+    adx_now = s.adx_hist[-1]
+    if adx_now < ADX_MIN:
+        return Decision(None, "ADX_BELOW_20")
+    rises = sum(1 for a, b in zip(s.adx_hist, s.adx_hist[1:]) if b > a)
+    if rises < ADX_RISE_MIN:
+        return Decision(None, "ADX_NOT_RISING")
+    lo, hi = CALL_RSI if direction == "CALL" else PUT_RSI
+    if not lo <= s.rsi14 <= hi:
+        return Decision(None, "RSI_OUT_OF_RANGE")
+    di_ok = s.plus_di > s.minus_di if direction == "CALL" else s.minus_di > s.plus_di
+    if not di_ok:
+        return Decision(None, "DI_DISAGREES")
+    candle = {"open": s.open, "high": s.high, "low": s.low, "close": s.close}
+    if not rejection_candle(candle, direction):
+        return Decision(None, "NO_REJECTION_CANDLE")
+    return Decision(direction, "SIGNAL")
+
+
+def snapshot_at(candles: list, ind: dict, i: int) -> Snapshot:
+    c = candles[i]
+    hist = tuple(ind["adx14"][i - 3:i + 1]) if i >= 3 else tuple([NAN] * 4)
+    return Snapshot(c.ts, c.open, c.high, c.low, c.close,
+                    ind["ema20"][i], ind["ema50"][i], ind["rsi14"][i],
+                    hist, ind["plus_di"][i], ind["minus_di"][i])
+
+
+def make_signal(pair: str, candle: Candle, s: Snapshot, direction: str) -> Signal:
+    close_ts = candle.ts + TIMEFRAME_SECONDS
+    return Signal(
+        pair=pair, candle_open_utc=iso_utc(candle.ts), candle_close_utc=iso_utc(close_ts),
+        direction=direction, close_price=candle.close, ema20=s.ema20, ema50=s.ema50,
+        rsi14=s.rsi14, adx14=s.adx_hist[-1], plus_di=s.plus_di, minus_di=s.minus_di,
+        sim_entry_utc=iso_utc(close_ts), sim_expiry_utc=iso_utc(close_ts + EXPIRY_SECONDS),
+        stake_usd=STAKE, payout_rate=PAYOUT)
+
+
+# --------------------------------------------------------------------------
+# One polling cycle: raw response -> validated -> decision
+# --------------------------------------------------------------------------
+def process_cycle(raw: Any, now: float, pair: str, state: PairState,
+                  min_history: int = MIN_CONTIGUOUS_CANDLES) -> CycleResult:
+    """Validate data and evaluate ONLY the newest closed candle.
+
+    Raises a DataError subclass for any data problem; in that case no signal
+    can result. Never raises for a normal no-signal outcome.
+    """
+    candles = normalize_candles(raw)
+    check_not_future(candles, now)
+    closed = closed_candles(candles, now)
+    forming = len(candles) - len(closed)
+    lag = check_fresh(closed, now)
+    runs, gaps = split_runs(closed)
+    run = runs[-1]
+    info = {"raw_count": len(candles), "closed_count": len(closed), "forming_dropped": forming,
+            "run_length": len(run), "gap_count": len(gaps), "close_lag_s": round(lag, 1),
+            "last_closed_open_utc": iso_utc(closed[-1].ts)}
+    if len(run) < min_history:
+        if gaps:
+            g = gaps[-1]
+            raise SessionGapError(
+                f"Latest contiguous run is {len(run)} candles (< {min_history}); last gap "
+                f"{g.missing_minutes} missing minute(s) between {iso_utc(g.after_ts)} and "
+                f"{iso_utc(g.resume_ts)}. Cannot tell session gap from data loss; failing closed")
+        raise InsufficientHistoryError(f"Only {len(run)} contiguous closed candles (< {min_history})")
+    check_not_frozen(run)
+    last = run[-1]
+    if state.last_ts is not None:
+        if last.ts < state.last_ts:
+            raise MalformedDataError("Candle series moved backwards relative to last evaluated candle")
+        if last.ts == state.last_ts:
+            return CycleResult("DUPLICATE_SUPPRESSED", "SAME_CANDLE", None, info)
+    ind = compute_indicators(run)
+    snap = snapshot_at(run, ind, len(run) - 1)
+    decision = decide(snap)
+    state.last_ts = last.ts
+    if decision.direction is None:
+        return CycleResult("NO_SIGNAL", decision.reason, None, info)
+    key = (pair, last.ts, decision.direction)
+    if key in state.emitted:
+        return CycleResult("DUPLICATE_SUPPRESSED", "SIGNAL_ALREADY_EMITTED", None, info)
+    if last.ts + TIMEFRAME_SECONDS < state.active_until:
+        return CycleResult("ACTIVE_SIGNAL_BLOCK", "SIGNAL_STILL_ACTIVE", None, info)
+    state.emitted.add(key)
+    state.active_until = last.ts + TIMEFRAME_SECONDS + EXPIRY_SECONDS
+    return CycleResult("SIGNAL", "SIGNAL", make_signal(pair, last, snap, decision.direction), info)
+
+
+# --------------------------------------------------------------------------
+# Offline simulation (proxy settlement - NOT broker settlement)
+# --------------------------------------------------------------------------
+def settle_proxy(signal_candle_ts: int, direction: str, future: list) -> dict:
+    if len(future) < EXPIRY_CANDLES:
+        raise DataError("Insufficient future candles for two-candle proxy expiry")
+    if future[0].ts != signal_candle_ts + TIMEFRAME_SECONDS or future[1].ts != future[0].ts + TIMEFRAME_SECONDS:
+        raise DataError("Future candles are not contiguous with the signal candle")
+    entry = future[0].open
+    exit_price = future[EXPIRY_CANDLES - 1].close
+    if exit_price == entry:
+        outcome, pnl = "TIE", 0.0
+    else:
+        won = exit_price > entry if direction == "CALL" else exit_price < entry
+        outcome, pnl = ("WIN", STAKE * PAYOUT) if won else ("LOSS", -STAKE)
+    return {"signal_candle_open_utc": iso_utc(signal_candle_ts), "direction": direction,
+            "entry_proxy_open": entry, "expiry_proxy_close": exit_price,
+            "stake_usd": STAKE, "payout_rate": PAYOUT, "outcome_proxy": outcome,
+            "net_pnl_proxy_usd": round(pnl, 2),
+            "settlement_type": "SIMULATED_CANDLE_PROXY_NOT_BROKER_SETTLEMENT"}
+
+
+def run_backtest(candles: list, pair: str = "OFFLINE", min_history: int = MIN_CONTIGUOUS_CANDLES) -> list:
+    """Replay the same decision rules causally over contiguous runs."""
+    runs, _ = split_runs(candles)
+    records = []
+    for run in runs:
+        if len(run) < min_history + EXPIRY_CANDLES:
+            continue
+        ind = compute_indicators(run)
+        active_until = 0.0
+        for i in range(min_history - 1, len(run) - EXPIRY_CANDLES):
+            decision = decide(snapshot_at(run, ind, i))
+            if decision.direction is None:
+                continue
+            c = run[i]
+            if c.ts + TIMEFRAME_SECONDS < active_until:
+                continue
+            active_until = c.ts + TIMEFRAME_SECONDS + EXPIRY_SECONDS
+            records.append(settle_proxy(c.ts, decision.direction, run[i + 1:i + 1 + EXPIRY_CANDLES]))
+    return records
+
+
+def wilson_interval(wins: int, n: int, z: float = 1.96) -> tuple:
+    if n == 0:
+        return (0.0, 1.0)
+    p = wins / n
+    denom = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+def summarize_records(records: list) -> dict:
+    wins = sum(1 for r in records if r["outcome_proxy"] == "WIN")
+    losses = sum(1 for r in records if r["outcome_proxy"] == "LOSS")
+    ties = sum(1 for r in records if r["outcome_proxy"] == "TIE")
+    decided = wins + losses
+    lo, hi = wilson_interval(wins, decided)
+    return {"trades": len(records), "wins": wins, "losses": losses, "ties": ties,
+            "win_rate_ex_ties": (wins / decided) if decided else None,
+            "wilson95_low": lo, "wilson95_high": hi,
+            "break_even_win_rate": BREAK_EVEN_WIN_RATE,
+            "net_pnl_proxy_usd": round(sum(r["net_pnl_proxy_usd"] for r in records), 2),
+            "warning": "Proxy results only; small samples prove nothing about profitability."}
+
+
+def write_csv(path: Path, records: list, fields: Optional[list] = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cols = fields or (list(records[0]) if records else ["empty"])
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=cols)
+        writer.writeheader()
+        writer.writerows(records)
+
+
+def read_candle_csv(path: Path) -> list:
+    with path.open("r", newline="", encoding="utf-8") as fh:
+        return list(csv.DictReader(fh))
+
+
+# --------------------------------------------------------------------------
+# Broker access: allow-list read-only facade
+# --------------------------------------------------------------------------
+class ReadOnlyIQ:
+    """Exposes ONLY start / close / catalogue / fetch_candles of a myiq client.
+
+    Every other attribute (including any order method the library may have)
+    raises AttributeError.
+    """
+    __slots__ = ("_c",)
+
+    def __init__(self, client: Any):
+        object.__setattr__(self, "_c", client)
+
+    def __getattr__(self, name: str):
+        raise AttributeError(f"ReadOnlyIQ does not expose {name!r} (read-only DRY program)")
+
+    def __setattr__(self, name: str, value: Any):
+        raise AttributeError("ReadOnlyIQ is immutable")
+
+    async def start(self):
+        return await _await(self._c.start(), CONNECT_TIMEOUT, "start()")
+
+    async def close(self):
+        closer = getattr(self._c, "close", None)
+        if callable(closer):
+            result = closer()
+            if inspect.isawaitable(result):
+                await asyncio.wait_for(result, timeout=CLOSE_TIMEOUT)
+
+    async def catalogue(self, kind: str):
+        """Fetch the active-instrument catalogue (documented myiq helpers, tried in order)."""
+        errors = []
+        try:
+            import myiq  # type: ignore
+            helper = getattr(myiq, "get_all_actives_status", None)
+        except Exception as exc:  # myiq missing/import failure
+            helper = None
+            errors.append(f"import myiq: {type(exc).__name__}")
+        if callable(helper):
+            try:
+                return await _await(helper(self._c, instrument_type=kind), CONNECT_TIMEOUT,
+                                    "get_all_actives_status()")
+            except Exception as exc:
+                errors.append(f"get_all_actives_status: {type(exc).__name__}")
+        method = getattr(self._c, "get_actives", None)
+        if callable(method):
+            try:
+                return await _await(method(kind), CONNECT_TIMEOUT, "get_actives()")
+            except Exception as exc:
+                errors.append(f"get_actives: {type(exc).__name__}")
+        raise CatalogueError("No catalogue method succeeded: " + "; ".join(errors or ["none available"]))
+
+    async def fetch_candles(self, active_id: int, total: int):
+        return await _await(
+            self._c.fetch_candles(active_id=active_id, duration=TIMEFRAME_SECONDS, total=total),
+            CANDLE_TIMEOUT, "fetch_candles()")
+
+
+async def _await(value: Any, timeout: float, label: str):
+    if not inspect.isawaitable(value):
+        raise TypeError(f"myiq {label} did not return an awaitable")
+    try:
+        return await asyncio.wait_for(value, timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(f"Timed out during myiq {label} after {timeout}s") from exc
+
+
+def redact(text: str, secrets: Iterable[Optional[str]]) -> str:
+    for s in secrets:
+        if s:
+            text = text.replace(s, "***")
+    return text
+
+
+def describe_raw_shape(raw: Any, now: float) -> dict:
+    """Evidence about the real response shape (field names/types only, no credentials)."""
+    shape: dict = {"python_type": type(raw).__name__}
+    try:
+        shape["count"] = len(raw)
+        first, last = record_mapping(raw[0]), record_mapping(raw[-1])
+        shape["record_type"] = type(raw[0]).__name__
+        shape["fields"] = {k: type(v).__name__ for k, v in first.items()}
+        shape["has_from_time"] = "from_time" in first
+        shape["has_id_field"] = "id" in first
+        for key in OPEN_TIME_FIELDS:
+            if key in last and last[key] is not None:
+                ts = epoch_seconds(last[key])
+                shape["last_open_field_used"] = key
+                shape["last_open_utc"] = iso_utc(ts)
+                shape["last_open_age_s"] = round(now - ts, 1)
+                shape["last_raw_candle_still_forming"] = ts + TIMEFRAME_SECONDS > now
+                break
+    except Exception as exc:
+        shape["describe_error"] = f"{type(exc).__name__}: {exc}"
+    return shape
+
+
+# --------------------------------------------------------------------------
+# API inspection (no login, no network)
+# --------------------------------------------------------------------------
+def inspect_api() -> dict:
+    report: dict = {"python": sys.version.split()[0], "program_version": VERSION}
+    try:
+        import importlib.metadata as md
+        report["myiq_distribution_version"] = md.version("myiq")
+    except Exception as exc:
+        report["myiq_distribution_version"] = f"unavailable: {type(exc).__name__}"
+    try:
+        import myiq  # type: ignore
+    except Exception as exc:
+        report["import_error"] = f"{type(exc).__name__}: {exc}"
+        return report
+    cls = getattr(myiq, "IQOption", None)
+    report["IQOption_present"] = cls is not None
+    if cls is not None:
+        sigs = {}
+        for name in ("__init__", "start", "close", "fetch_candles", "get_actives", "check_active"):
+            fn = getattr(cls, name, None)
+            if fn is None:
+                sigs[name] = "MISSING"
+                continue
+            try:
+                sigs[name] = {"signature": str(inspect.signature(fn)),
+                              "is_coroutine_function": inspect.iscoroutinefunction(fn)}
+            except (TypeError, ValueError) as exc:
+                sigs[name] = f"signature unavailable: {exc}"
+        report["IQOption_signatures"] = sigs
+        report["IQOption_public_method_names"] = sorted(
+            n for n in dir(cls) if not n.startswith("_") and callable(getattr(cls, n, None)))
+    helper = getattr(myiq, "get_all_actives_status", None)
+    if helper is not None:
+        try:
+            report["get_all_actives_status"] = {"signature": str(inspect.signature(helper)),
+                                                "is_coroutine_function": inspect.iscoroutinefunction(helper)}
+        except (TypeError, ValueError) as exc:
+            report["get_all_actives_status"] = f"signature unavailable: {exc}"
+    else:
+        report["get_all_actives_status"] = "MISSING"
+    candle = getattr(myiq, "Candle", None)
+    if candle is not None:
+        fields = getattr(candle, "model_fields", None)
+        report["Candle_fields"] = (
+            {k: str(getattr(v, "annotation", "?")) for k, v in fields.items()} if fields else
+            sorted(getattr(candle, "__annotations__", {})))
+    else:
+        report["Candle_fields"] = "Candle class MISSING"
+    return report
+
+
+# --------------------------------------------------------------------------
+# Live polling (read-only)
+# --------------------------------------------------------------------------
+def seconds_until_next_poll(now: float, offset: float) -> float:
+    target = math.floor(now / TIMEFRAME_SECONDS) * TIMEFRAME_SECONDS + offset
+    if target <= now:
+        target += TIMEFRAME_SECONDS
+    return target - now
+
+
+def default_client_factory(email: str, password: str) -> Callable[[], ReadOnlyIQ]:
+    def factory() -> ReadOnlyIQ:
+        from myiq import IQOption  # type: ignore
+        return ReadOnlyIQ(IQOption(email, password))
+    return factory
+
+
+async def run_poll(args: Any, client_factory: Optional[Callable[[], Any]] = None,
+                   clock: Callable[[], float] = time.time,
+                   sleeper: Callable[[float], Any] = asyncio.sleep) -> int:
+    email, password = os.getenv("IQ_EMAIL"), os.getenv("IQ_PASS")
+    secrets = (email, password)
+    if client_factory is None:
+        if not email or not password:
+            raise RuntimeError("IQ_EMAIL and IQ_PASS secrets are required for poll mode")
+        client_factory = default_client_factory(email, password)
+
+    out_dir: Path = args.output_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary: dict = {"program_version": VERSION, "pair": args.pair, "catalogue": args.catalogue,
+                     "order_count": 0, "cycles_requested": args.cycles, "cycles_ok": 0,
+                     "cycles_failed": 0, "failures_by_category": {}, "signals": 0,
+                     "duplicates_suppressed": 0, "active_blocks": 0, "reconnects": 0,
+                     "forming_last_candle_cycles": 0, "closed_last_candle_cycles": 0,
+                     "aborted": None}
+    signal_rows: list = []
+    state = PairState()
+    started = clock()
+    client = None
+    instrument: dict = {}
+
+    def fail(category: str, exc: BaseException) -> None:
+        summary["cycles_failed"] += 1
+        summary["failures_by_category"][category] = summary["failures_by_category"].get(category, 0) + 1
+        LOG.error("%s detail=%s: %s", category, type(exc).__name__, redact(str(exc), secrets))
+
+    async def connect() -> None:
+        nonlocal client, instrument
+        client = client_factory()
+        try:
+            await client.start()
+        except Exception as exc:
+            client = None
+            raise ConnectionError(f"AUTH_OR_CONNECT_FAIL {type(exc).__name__}: {redact(str(exc), secrets)}") from exc
+        LOG.info("CONNECTED websocket/auth ok (credentials not logged)")
+        catalogue = await client.catalogue(args.catalogue)
+        LOG.info("CATALOGUE_SHAPE type=%s size=%s", type(catalogue).__name__,
+                 len(catalogue) if hasattr(catalogue, "__len__") else "n/a")
+        instrument = resolve_otc_instrument(catalogue, args.pair)
+        LOG.info("RESOLVED pair=%s active_id=%s open_status=%s entry_keys=%s", args.pair,
+                 instrument["active_id"], instrument["open_status"], instrument["entry_keys"])
+        expected = HISTORICAL_OTC_IDS.get(args.pair)
+        if expected is not None and expected != instrument["active_id"]:
+            LOG.warning("ID_DIFFERS_FROM_HISTORY resolved=%s historical=%s (catalogue wins)",
+                        instrument["active_id"], expected)
+        summary["instrument"] = instrument
+
+    async def disconnect() -> None:
+        nonlocal client
+        if client is not None:
+            try:
+                await client.close()
+                LOG.info("CLIENT_CLOSED")
+            except Exception as exc:
+                LOG.warning("CLIENT_CLOSE_FAIL %s", type(exc).__name__)
+            client = None
+
+    exit_code = 1
+    try:
+        try:
+            await connect()
+        except ConnectionError as exc:
+            LOG.error("%s", exc)
+            summary["aborted"] = "AUTH_OR_CONNECT_FAIL"
+            return 1
+        except Exception as exc:  # noqa: BLE001  (catalogue/timeout/any: fail closed)
+            LOG.error("CATALOGUE_FAIL detail=%s: %s", type(exc).__name__, redact(str(exc), secrets))
+            summary["aborted"] = "CATALOGUE_FAIL"
+            return 1
+
+        consecutive = 0
+        for cycle in range(1, args.cycles + 1):
+            if clock() - started > args.max_runtime:
+                LOG.error("WORKFLOW_RUNTIME_LIMIT reached after %d cycles; stopping safely", cycle - 1)
+                summary["aborted"] = "RUNTIME_LIMIT"
+                break
+            try:
+                raw = await client.fetch_candles(instrument["active_id"], args.limit)
+                now = clock()
+                if cycle == 1 or "raw_shape" not in summary:
+                    summary["raw_shape"] = describe_raw_shape(raw, now)
+                    LOG.info("RAW_SHAPE %s", json.dumps(summary["raw_shape"], default=str))
+                else:
+                    last_shape = describe_raw_shape(raw, now)
+                    key = "forming_last_candle_cycles" if last_shape.get("last_raw_candle_still_forming") \
+                        else "closed_last_candle_cycles"
+                    summary[key] += 1
+                result = process_cycle(raw, now, args.pair, state)
+            except DataError as exc:
+                fail(exc.category, exc)
+                consecutive += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # transport/timeouts/unknown
+                fail("TRANSPORT_FAIL", exc)
+                consecutive += 1
+            else:
+                consecutive = 0
+                summary["cycles_ok"] += 1
+                if result.status == "SIGNAL":
+                    summary["signals"] += 1
+                    sig = result.signal
+                    LOG.info("DRY_SIGNAL pair=%s direction=%s candle=%s NO_ORDER_PLACED",
+                             sig.pair, sig.direction, sig.candle_open_utc)
+                    signal_rows.append(asdict(sig))
+                elif result.status == "DUPLICATE_SUPPRESSED":
+                    summary["duplicates_suppressed"] += 1
+                    LOG.info("DUPLICATE_SUPPRESSED reason=%s info=%s", result.reason, result.info)
+                elif result.status == "ACTIVE_SIGNAL_BLOCK":
+                    summary["active_blocks"] += 1
+                    LOG.info("ACTIVE_SIGNAL_BLOCK info=%s", result.info)
+                else:
+                    LOG.info("NO_SIGNAL reason=%s info=%s", result.reason, result.info)
+
+            if consecutive >= RECONNECT_AFTER_FAILURES and cycle < args.cycles:
+                if summary["reconnects"] >= MAX_RECONNECTS:
+                    LOG.error("RECONNECT_LIMIT reached; aborting safely")
+                    summary["aborted"] = "RECONNECT_LIMIT"
+                    break
+                summary["reconnects"] += 1
+                LOG.warning("RECONNECT attempt=%d after %d consecutive failures",
+                            summary["reconnects"], consecutive)
+                await disconnect()
+                try:
+                    await connect()
+                    consecutive = 0
+                except Exception as exc:  # noqa: BLE001
+                    LOG.error("RECONNECT_FAIL detail=%s: %s", type(exc).__name__, redact(str(exc), secrets))
+                    summary["aborted"] = "RECONNECT_FAIL"
+                    break
+            if cycle < args.cycles:
+                await sleeper(seconds_until_next_poll(clock(), args.poll_offset))
+        exit_code = 0 if (summary["cycles_ok"] >= 1 and summary["aborted"] is None) else 1
+        return exit_code
+    finally:
+        await disconnect()
+        if signal_rows:
+            write_csv(out_dir / "trend_rider_dry_signals.csv", signal_rows)
+        summary["exit_code"] = exit_code
+        (out_dir / "poll_summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+        LOG.info("SUMMARY %s", json.dumps(summary, default=str))
+        LOG.info("DRY POLL COMPLETE order_count=0")
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="IQ OTC Trend Rider read-only DRY runner")
+    p.add_argument("--mode", choices=("inspect", "offline", "poll"), default="offline")
+    p.add_argument("--pair", choices=ALLOWED_PAIRS, default=os.getenv("IQ_OTC_PAIR") or "EURUSD_OTC")
+    p.add_argument("--csv", type=Path, default=Path("data/candles.csv"))
+    p.add_argument("--output-dir", type=Path, default=Path("logs"))
+    p.add_argument("--catalogue", default="turbo",
+                   help="instrument type for the catalogue lookup (documented myiq example uses 'turbo')")
+    p.add_argument("--cycles", type=int, default=3)
+    p.add_argument("--limit", type=int, default=150)
+    p.add_argument("--poll-offset", type=float, default=5.0,
+                   help="seconds after each minute boundary at which to poll")
+    p.add_argument("--max-runtime", type=float, default=1800.0)
+    return p
+
+
+def main(argv: Optional[list] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not 1 <= args.cycles <= 30:
+        parser.error("--cycles must be 1..30")
+    if not MIN_CONTIGUOUS_CANDLES <= args.limit <= 1000:
+        parser.error(f"--limit must be {MIN_CONTIGUOUS_CANDLES}..1000")
+    if not 1 <= args.poll_offset <= 30:
+        parser.error("--poll-offset must be 1..30")
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    handlers = [logging.StreamHandler(sys.stdout),
+                logging.FileHandler(args.output_dir / "trend_rider.log", encoding="utf-8")]
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        handlers=handlers, force=True)
+    LOG.info("START version=%s mode=%s READ_ONLY_DRY", VERSION, args.mode)
+
+    if args.mode == "inspect":
+        report = inspect_api()
+        (args.output_dir / "api_inspection.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+        LOG.info("API_INSPECTION %s", json.dumps(report, default=str))
+        return 0
+
+    if args.mode == "offline":
+        if not args.csv.exists():
+            LOG.warning("OFFLINE_SKIPPED: %s not found", args.csv)
+            return 0
+        try:
+            candles = normalize_candles(read_candle_csv(args.csv))
+        except DataError as exc:
+            LOG.error("%s %s", exc.category, exc)
+            return 1
+        records = run_backtest(candles, args.pair)
+        write_csv(args.output_dir / "trend_rider_simulated_ledger.csv", records,
+                  None if records else ["signal_candle_open_utc", "direction", "entry_proxy_open",
+                                        "expiry_proxy_close", "stake_usd", "payout_rate",
+                                        "outcome_proxy", "net_pnl_proxy_usd", "settlement_type"])
+        stats = summarize_records(records)
+        (args.output_dir / "offline_summary.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
+        LOG.warning("Offline ledger holds candle-proxy outcomes, not broker trades")
+        LOG.info("OFFLINE_SUMMARY %s", json.dumps(stats))
+        return 0
+
+    try:
+        return asyncio.run(run_poll(args))
+    except RuntimeError as exc:
+        LOG.error("CONFIG_FAIL %s", exc)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

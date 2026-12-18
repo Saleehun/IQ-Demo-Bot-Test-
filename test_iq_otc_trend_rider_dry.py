@@ -1,0 +1,992 @@
+"""Offline tests for iq_otc_trend_rider_dry. No network, no broker, no credentials.
+
+Passing these tests does NOT prove live broker compatibility.
+"""
+import ast
+import asyncio
+import io
+import json
+import logging
+import math
+import random
+import re
+import tempfile
+import unittest
+from dataclasses import dataclass
+from fractions import Fraction
+from pathlib import Path
+from types import SimpleNamespace
+
+import iq_otc_trend_rider_dry as m
+
+HERE = Path(__file__).resolve().parent
+MAIN_SRC = HERE / "iq_otc_trend_rider_dry.py"
+T0 = 1_800_000_000  # multiple of 60
+
+
+# ---------------------------------------------------------------- helpers
+def gen_rows(seed, drift, n=160, start=T0, key="from_time"):
+    """Deterministic synthetic M1 candles (uses only Random.random())."""
+    r = random.Random(seed)
+    p, out = 1.1, []
+    for i in range(n):
+        o = p
+        c = o + drift + (r.random() - 0.5) * 0.0006
+        hi = max(o, c) + r.random() * 0.0004
+        lo = min(o, c) - r.random() * 0.0004
+        out.append({key: start + i * 60, "open": o, "high": hi, "low": lo, "close": c})
+        p = c
+    return out
+
+
+def flat_trend_rows(n=120, start=T0):
+    return [{"from_time": start + i * 60, "open": 1.1 + i * 1e-5, "max": 1.1 + i * 1e-5 + 2e-5,
+             "min": 1.1 + i * 1e-5 - 2e-5, "close": 1.1 + i * 1e-5 + 1e-5} for i in range(n)]
+
+
+def now_after(rows, extra=10.0):
+    return rows[-1]["from_time"] + 60 + extra
+
+
+# Independent textbook reference (Fraction arithmetic, different code structure)
+def ref_rsi(closes, n=14):
+    c = [Fraction(x).limit_denominator(10**9) for x in closes]
+    ups = [max(c[i] - c[i - 1], 0) for i in range(1, len(c))]
+    dns = [max(c[i - 1] - c[i], 0) for i in range(1, len(c))]
+    ag, al = sum(ups[:n]) / n, sum(dns[:n]) / n
+    res = {n: ag, }
+    out = {n: (100 - 100 / (1 + ag / al)) if al else Fraction(100)}
+    for k in range(n, len(ups)):
+        ag = (ag * (n - 1) + ups[k]) / n
+        al = (al * (n - 1) + dns[k]) / n
+        out[k + 1] = (100 - 100 / (1 + ag / al)) if al else Fraction(100)
+    return {k: float(v) for k, v in out.items()}
+
+
+def ref_adx(h, l, c, n=14):
+    N = len(c)
+    F = lambda x: Fraction(x).limit_denominator(10**9)
+    h, l, c = [F(x) for x in h], [F(x) for x in l], [F(x) for x in c]
+    tr, p, mm = {}, {}, {}
+    for i in range(1, N):
+        u, d = h[i] - h[i - 1], l[i - 1] - l[i]
+        p[i] = u if (u > d and u > 0) else Fraction(0)
+        mm[i] = d if (d > u and d > 0) else Fraction(0)
+        tr[i] = max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
+    # Wilder smoothing expressed as running AVERAGES (m.py uses running sums)
+    atr, ap, am = sum(tr[i] for i in range(1, n + 1)) / n, sum(p[i] for i in range(1, n + 1)) / n, \
+        sum(mm[i] for i in range(1, n + 1)) / n
+    pdi, mdi, dx = {}, {}, {}
+    for i in range(n, N):
+        if i > n:
+            atr = (atr * (n - 1) + tr[i]) / n
+            ap = (ap * (n - 1) + p[i]) / n
+            am = (am * (n - 1) + mm[i]) / n
+        pdi[i], mdi[i] = 100 * ap / atr, 100 * am / atr
+        dx[i] = 100 * abs(pdi[i] - mdi[i]) / (pdi[i] + mdi[i]) if (pdi[i] + mdi[i]) else Fraction(0)
+    adx = {2 * n - 1: sum(dx[i] for i in range(n, 2 * n)) / n}
+    for i in range(2 * n, N):
+        adx[i] = (adx[i - 1] * (n - 1) + dx[i]) / n
+    f = lambda d: {k: float(v) for k, v in d.items()}
+    return f(pdi), f(mdi), f(adx)
+
+
+def snap(**kw):
+    base = dict(ts=T0, open=10.0, high=10.23, low=9.5, close=10.2, ema20=10.1, ema50=10.0, rsi14=60.0,
+                adx_hist=(20.0, 21.0, 22.0, 23.0), plus_di=30.0, minus_di=10.0)
+    base.update(kw)
+    return m.Snapshot(**base)
+
+
+def put_snap(**kw):
+    base = dict(open=10.2, high=10.7, low=9.97, close=10.0, ema20=9.9, ema50=10.0, rsi14=40.0,
+                plus_di=10.0, minus_di=30.0)
+    base.update(kw)
+    return snap(**base)
+
+
+# ---------------------------------------------------------------- timestamps
+class TimestampTests(unittest.TestCase):
+    def test_from_time_supported(self):
+        c = m.normalize_candles(flat_trend_rows())
+        self.assertEqual(c[0].ts, T0)
+
+    def test_from_field_supported(self):
+        rows = [{("from" if k == "from_time" else k): v for k, v in r.items()} for r in flat_trend_rows()]
+        self.assertEqual(m.normalize_candles(rows)[0].ts, T0)
+
+    def test_epoch_units(self):
+        for mult in (1, 1000, 10**6, 10**9):
+            self.assertEqual(m.epoch_seconds(T0 * mult), T0)
+
+    def test_iso_aware_ok_naive_rejected(self):
+        self.assertEqual(m.epoch_seconds("2027-01-15T08:00:00+00:00"), 1_800_000_000.0)
+        self.assertEqual(m.epoch_seconds("2027-01-15T08:00:00Z"), 1_800_000_000.0)
+        with self.assertRaisesRegex(ValueError, "naive"):
+            m.epoch_seconds("2027-01-15T08:00:00")
+
+    def test_numeric_string_ok(self):
+        self.assertEqual(m.epoch_seconds(str(T0)), T0)
+
+    def test_invalid_values_rejected(self):
+        for bad in (None, True, float("nan"), float("inf"), "abc", [], {}):
+            with self.assertRaises(ValueError):
+                m.epoch_seconds(bad)
+
+    def test_1970_regression_small_values_rejected(self):
+        # Run 50289682321 showed 1970-01-13T16:34:49 (= 1,096,489 s): an ID read as a timestamp.
+        with self.assertRaisesRegex(ValueError, "outside"):
+            m.epoch_seconds(1_096_489)
+        with self.assertRaises(ValueError):
+            m.epoch_seconds(12345)
+
+    def test_id_is_never_used_as_timestamp(self):
+        rows = [{k: v for k, v in r.items() if k != "from_time"} | {"id": 1_096_489 + i}
+                for i, r in enumerate(flat_trend_rows())]
+        with self.assertRaisesRegex(ValueError, "never interpreted as timestamps"):
+            m.normalize_candles(rows)
+
+    def test_id_ignored_when_from_time_present(self):
+        rows = [dict(r, id=5 + i) for i, r in enumerate(flat_trend_rows())]
+        c = m.normalize_candles(rows)
+        self.assertEqual(c[0].ts, T0)
+        self.assertGreater(c[0].ts, 1_700_000_000)
+
+    def test_conflicting_time_fields_rejected(self):
+        rows = flat_trend_rows()
+        rows[3]["from"] = rows[3]["from_time"] + 60
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            m.normalize_candles(rows)
+
+    def test_at_field_not_used_as_open_time(self):
+        rows = [{k: v for k, v in r.items() if k != "from_time"} | {"at": (T0 + i * 60) * 10**9}
+                for i, r in enumerate(flat_trend_rows())]
+        with self.assertRaisesRegex(ValueError, "Missing explicit"):
+            m.normalize_candles(rows)
+
+    def test_boundary_enforced(self):
+        rows = flat_trend_rows()
+        rows[5]["from_time"] += 7
+        with self.assertRaisesRegex(ValueError, "60s boundary"):
+            m.normalize_candles(rows)
+
+    def test_to_time_duration_checked(self):
+        rows = flat_trend_rows()
+        for r in rows:
+            r["to_time"] = r["from_time"] + 60
+        m.normalize_candles(rows)
+        rows[2]["to_time"] = rows[2]["from_time"] + 120
+        with self.assertRaisesRegex(ValueError, "duration"):
+            m.normalize_candles(rows)
+
+    def test_model_like_object_supported(self):
+        @dataclass
+        class Candle:
+            from_time: int
+            open: float
+            max: float
+            min: float
+            close: float
+            id: int = 7
+        data = [Candle(r["from_time"], r["open"], r["max"], r["min"], r["close"]) for r in flat_trend_rows()]
+        self.assertEqual(len(m.normalize_candles(data)), 120)
+
+    def test_pydantic_style_model_dump(self):
+        class Fake:
+            def __init__(self, d): self._d = d
+            def model_dump(self): return self._d
+        data = [Fake(r) for r in flat_trend_rows()]
+        self.assertEqual(len(m.normalize_candles(data)), 120)
+
+
+# ---------------------------------------------------------------- integrity
+class IntegrityTests(unittest.TestCase):
+    def test_empty_and_none(self):
+        with self.assertRaises(m.EmptyResponseError):
+            m.normalize_candles([])
+        with self.assertRaises(m.EmptyResponseError):
+            m.normalize_candles(None)
+
+    def test_wrong_type_and_awaitable(self):
+        with self.assertRaises(m.MalformedDataError):
+            m.normalize_candles("text")
+
+        async def coro():
+            return []
+        c = coro()
+        try:
+            with self.assertRaises(TypeError):
+                m.normalize_candles(c)
+        finally:
+            c.close()
+
+    def test_duplicate_timestamp(self):
+        rows = flat_trend_rows()
+        rows[4] = dict(rows[3])
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            m.normalize_candles(rows)
+
+    def test_out_of_order(self):
+        rows = flat_trend_rows()
+        rows[4], rows[5] = rows[5], rows[4]
+        with self.assertRaisesRegex(ValueError, "chronological"):
+            m.normalize_candles(rows)
+
+    def test_ohlc_violations(self):
+        for field, value in (("min", 9.0 + 100), ("max", 0.5), ("open", -1.0), ("close", float("nan")),
+                             ("close", "x"), ("open", None)):
+            rows = flat_trend_rows()
+            rows[10][field] = value
+            with self.assertRaises(ValueError, msg=f"{field}={value!r}"):
+                m.normalize_candles(rows)
+
+    def test_missing_price_field(self):
+        rows = flat_trend_rows()
+        del rows[3]["close"]
+        with self.assertRaisesRegex(ValueError, "missing required"):
+            m.normalize_candles(rows)
+
+
+# ---------------------------------------------------------------- gaps / closed / fresh
+class ContinuityFreshnessTests(unittest.TestCase):
+    def test_split_runs_and_gap_sizes(self):
+        rows = flat_trend_rows(30)
+        del rows[10:13]
+        runs, gaps = m.split_runs(m.normalize_candles(rows))
+        self.assertEqual([len(r) for r in runs], [10, 17])
+        self.assertEqual(gaps[0].missing_minutes, 3)
+
+    def test_session_gap_is_distinguished_from_malformed(self):
+        rows = flat_trend_rows(150)
+        del rows[100:110]
+        now = now_after(rows)
+        with self.assertRaises(m.SessionGapError) as ctx:
+            m.process_cycle(rows, now, "EURUSD_OTC", m.PairState())
+        self.assertEqual(ctx.exception.category, "SESSION_GAP")
+        self.assertEqual(m.MalformedDataError.category, "MALFORMED")
+        self.assertIn("failing closed", str(ctx.exception))
+
+    def test_old_gap_with_long_recent_run_is_tolerated(self):
+        rows = flat_trend_rows(260)
+        del rows[10:15]
+        res = m.process_cycle(rows, now_after(rows), "EURUSD_OTC", m.PairState())
+        self.assertEqual(res.info["gap_count"], 1)
+        self.assertGreaterEqual(res.info["run_length"], m.MIN_CONTIGUOUS_CANDLES)
+
+    def test_insufficient_history(self):
+        rows = flat_trend_rows(60)
+        with self.assertRaises(m.InsufficientHistoryError):
+            m.process_cycle(rows, now_after(rows), "EURUSD_OTC", m.PairState())
+
+    def test_forming_candle_is_dropped_by_time(self):
+        rows = flat_trend_rows(120)
+        now = rows[-1]["from_time"] + 30       # last candle only 30s old -> forming
+        res = m.process_cycle(rows, now, "EURUSD_OTC", m.PairState())
+        self.assertEqual(res.info["forming_dropped"], 1)
+        self.assertEqual(res.info["last_closed_open_utc"], m.iso_utc(rows[-2]["from_time"]))
+
+    def test_all_closed_response_not_wrongly_trimmed(self):
+        rows = flat_trend_rows(120)
+        res = m.process_cycle(rows, now_after(rows), "EURUSD_OTC", m.PairState())
+        self.assertEqual(res.info["forming_dropped"], 0)
+
+    def test_stale_rejected(self):
+        rows = flat_trend_rows(120)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            m.process_cycle(rows, now_after(rows, 500), "EURUSD_OTC", m.PairState())
+
+    def test_future_rejected(self):
+        rows = flat_trend_rows(120)
+        with self.assertRaisesRegex(ValueError, "future"):
+            m.process_cycle(rows, rows[-1]["from_time"] - 120, "EURUSD_OTC", m.PairState())
+
+    def test_frozen_feed_rejected(self):
+        rows = flat_trend_rows(120)
+        for r in rows[-6:]:
+            r.update(open=1.2, max=1.2, min=1.2, close=1.2)
+        with self.assertRaises(m.FrozenFeedError):
+            m.process_cycle(rows, now_after(rows), "EURUSD_OTC", m.PairState())
+
+
+# ---------------------------------------------------------------- indicators
+class IndicatorTests(unittest.TestCase):
+    def test_ema_hand_calculation(self):
+        out = m.ema([1, 2, 3, 4, 5], 3)
+        self.assertTrue(math.isnan(out[0]) and math.isnan(out[1]))
+        self.assertEqual(out[2:], [2.0, 3.0, 4.0])
+
+    def test_ema_warmup_positions(self):
+        v = list(range(1, 80))
+        self.assertTrue(math.isnan(m.ema(v, 50)[48]))
+        self.assertFalse(math.isnan(m.ema(v, 50)[49]))
+        self.assertFalse(math.isnan(m.ema(v, 20)[19]))
+
+    def test_rsi_matches_exact_reference(self):
+        rng = random.Random(5)
+        closes, p = [], 100.0
+        for _ in range(120):
+            p += rng.random() - 0.5
+            closes.append(round(p, 4))
+        ref, got = ref_rsi(closes), m.rsi(closes)
+        for k, v in ref.items():
+            self.assertAlmostEqual(got[k], v, places=7, msg=f"idx {k}")
+        self.assertTrue(math.isnan(got[13]))
+
+    def test_rsi_worked_example_approximate(self):
+        # Widely published 14-period worked example (values recalled from memory, so only a
+        # loose +-0.1 sanity check; exact correctness is established by the Fraction reference).
+        closes = [44.34, 44.09, 44.15, 43.61, 44.33, 44.83, 45.10, 45.42, 45.84, 46.08, 45.89, 46.03,
+                  45.61, 46.28, 46.28, 46.00, 46.03, 46.41, 46.22, 45.64]
+        got = m.rsi(closes)[14:]
+        for g, e in zip(got, (70.53, 66.32, 66.55, 69.41, 66.36, 57.97)):
+            self.assertAlmostEqual(g, e, delta=0.1)
+
+    def test_rsi_extremes(self):
+        self.assertEqual(m.rsi([float(i) for i in range(1, 40)])[-1], 100.0)
+        self.assertEqual(m.rsi([5.0] * 40)[-1], 50.0)
+        self.assertEqual(m.rsi([float(40 - i) for i in range(40)])[-1], 0.0)
+
+    def test_adx_di_match_exact_reference(self):
+        rows = m.normalize_candles(gen_rows(11, 0.00002, n=140))
+        h, l, c = [x.high for x in rows], [x.low for x in rows], [x.close for x in rows]
+        pdi, mdi, adx = m.adx_di(h, l, c)
+        rp, rm, ra = ref_adx(h, l, c)
+        for k, v in rp.items():
+            self.assertAlmostEqual(pdi[k], v, places=6)
+            self.assertAlmostEqual(mdi[k], rm[k], places=6)
+        for k, v in ra.items():
+            self.assertAlmostEqual(adx[k], v, places=6)
+
+    def test_adx_warmup_positions(self):
+        rows = m.normalize_candles(gen_rows(2, 0.0, n=60))
+        pdi, mdi, adx = m.adx_di([x.high for x in rows], [x.low for x in rows], [x.close for x in rows])
+        self.assertTrue(math.isnan(pdi[13]) and not math.isnan(pdi[14]))
+        self.assertTrue(math.isnan(adx[26]) and not math.isnan(adx[27]))
+
+    def test_adx_strong_uptrend_directional(self):
+        n = 80
+        c = [100 + i for i in range(n)]
+        pdi, mdi, adx = m.adx_di([x + 0.5 for x in c], [x - 0.5 for x in c], c)
+        self.assertGreater(pdi[-1], mdi[-1])
+        self.assertGreater(adx[-1], 40)
+
+    def test_no_look_ahead(self):
+        cs = m.normalize_candles(gen_rows(3, 0.00004, n=160))
+        full = m.compute_indicators(cs)
+        part = m.compute_indicators(cs[:120])
+        for key in full:
+            for i in range(120):
+                a, b = full[key][i], part[key][i]
+                self.assertTrue((math.isnan(a) and math.isnan(b)) or a == b, f"{key}[{i}]")
+
+    def test_zero_range_gives_nan_not_crash(self):
+        flat = [100.0] * 60
+        pdi, mdi, adx = m.adx_di(flat, flat, flat)
+        self.assertTrue(math.isnan(adx[-1]))
+
+
+# ---------------------------------------------------------------- strategy
+class StrategyTests(unittest.TestCase):
+    def test_correct_call(self):
+        self.assertEqual(m.decide(snap()), m.Decision("CALL", "SIGNAL"))
+
+    def test_correct_put(self):
+        self.assertEqual(m.decide(put_snap()), m.Decision("PUT", "SIGNAL"))
+
+    def test_wrong_trend_rejected(self):
+        # PUT-style RSI/DI/candle but EMA20 above EMA50 -> treated as CALL trend -> RSI fails
+        self.assertEqual(m.decide(put_snap(ema20=10.1, ema50=10.0)).reason, "RSI_OUT_OF_RANGE")
+        self.assertEqual(m.decide(snap(ema20=10.0, ema50=10.0)).reason, "NO_TREND")
+
+    def test_rsi_outside_range(self):
+        for rsi in (49.9, 70.1):
+            self.assertEqual(m.decide(snap(rsi14=rsi)).reason, "RSI_OUT_OF_RANGE")
+        for rsi in (29.9, 50.1):
+            self.assertEqual(m.decide(put_snap(rsi14=rsi)).reason, "RSI_OUT_OF_RANGE")
+
+    def test_rsi_boundaries_inclusive(self):
+        for rsi in (50.0, 70.0):
+            self.assertEqual(m.decide(snap(rsi14=rsi)).direction, "CALL")
+        for rsi in (30.0, 50.0):
+            self.assertEqual(m.decide(put_snap(rsi14=rsi)).direction, "PUT")
+
+    def test_adx_below_threshold(self):
+        self.assertEqual(m.decide(snap(adx_hist=(15.0, 16.0, 17.0, 19.99))).reason, "ADX_BELOW_20")
+        self.assertEqual(m.decide(snap(adx_hist=(15.0, 16.0, 17.0, 20.0))).direction, "CALL")
+
+    def test_adx_not_rising(self):
+        self.assertEqual(m.decide(snap(adx_hist=(25.0, 24.0, 23.0, 22.0))).reason, "ADX_NOT_RISING")
+        self.assertEqual(m.decide(snap(adx_hist=(25.0, 26.0, 25.5, 25.0))).reason, "ADX_NOT_RISING")  # 1 of 3
+
+    def test_adx_rising_two_of_three_ok(self):
+        self.assertEqual(m.decide(snap(adx_hist=(25.0, 24.0, 25.0, 26.0))).direction, "CALL")  # 2 of 3
+
+    def test_di_disagreement(self):
+        self.assertEqual(m.decide(snap(plus_di=10.0, minus_di=30.0)).reason, "DI_DISAGREES")
+        self.assertEqual(m.decide(put_snap(plus_di=30.0, minus_di=10.0)).reason, "DI_DISAGREES")
+
+    def test_missing_rejection_candle(self):
+        self.assertEqual(m.decide(snap(low=10.0, high=10.2)).reason, "NO_REJECTION_CANDLE")
+        self.assertEqual(m.decide(snap(open=10.2, close=10.0)).reason, "NO_REJECTION_CANDLE")  # bearish for CALL
+        self.assertEqual(m.decide(put_snap(high=10.2, low=10.0)).reason, "NO_REJECTION_CANDLE")
+
+    def test_nan_inputs_insufficient(self):
+        self.assertEqual(m.decide(snap(rsi14=float("nan"))).reason, "INSUFFICIENT_HISTORY")
+        self.assertEqual(m.decide(snap(adx_hist=(float("nan"), 1, 2, 3))).reason, "INSUFFICIENT_HISTORY")
+
+    def test_rejection_candle_examples(self):
+        self.assertTrue(m.rejection_candle({"open": 10.0, "close": 10.2, "high": 10.23, "low": 9.5}, "CALL"))
+        self.assertTrue(m.rejection_candle({"open": 10.2, "close": 10.0, "high": 10.7, "low": 9.97}, "PUT"))
+        self.assertFalse(m.rejection_candle({"open": 1, "close": 1, "high": 1, "low": 1}, "CALL"))
+
+    def test_end_to_end_call_and_put_through_pipeline(self):
+        for seed, drift, idx, want in ((3, 0.00004, 119, "CALL"), (3, -0.00004, 143, "PUT")):
+            rows = gen_rows(seed, drift)[:idx + 1]
+            res = m.process_cycle(rows, now_after(rows), "EURUSD_OTC", m.PairState())
+            self.assertEqual(res.status, "SIGNAL", res.reason)
+            self.assertEqual(res.signal.direction, want)
+            # independent re-verification of every condition with the reference implementation
+            h, l, c = ([r[k] for r in rows] for k in ("high", "low", "close"))
+            pdi, mdi, adx = ref_adx(h, l, c)
+            ref_r = ref_rsi(c)
+            i = len(rows) - 1
+            self.assertGreaterEqual(adx[i], 20)
+            self.assertAlmostEqual(res.signal.adx14, adx[i], places=6)
+            self.assertAlmostEqual(res.signal.rsi14, ref_r[i], places=6)
+            self.assertEqual(pdi[i] > mdi[i], want == "CALL")
+            self.assertGreaterEqual(sum(adx[j] > adx[j - 1] for j in range(i - 2, i + 1)), 2)
+            self.assertEqual(res.signal.note, "DRY_SIGNAL_ONLY_NO_ORDER")
+
+    def test_signal_is_only_on_closed_candle(self):
+        rows = gen_rows(3, 0.00004)[:120]
+        forming_now = rows[-1]["from_time"] + 20      # signal candle still forming
+        res = m.process_cycle(rows, forming_now, "EURUSD_OTC", m.PairState())
+        self.assertNotEqual(res.status, "SIGNAL")     # evaluates the previous closed candle instead
+        self.assertEqual(res.info["forming_dropped"], 1)
+
+
+# ---------------------------------------------------------------- duplicates / active
+class DuplicateTests(unittest.TestCase):
+    def setUp(self):
+        self.rows = gen_rows(3, 0.00004)[:120]
+        self.now = now_after(self.rows)
+
+    def test_same_candle_not_reevaluated(self):
+        st = m.PairState()
+        first = m.process_cycle(self.rows, self.now, "EURUSD_OTC", st)
+        second = m.process_cycle(self.rows, self.now + 5, "EURUSD_OTC", st)
+        self.assertEqual(first.status, "SIGNAL")
+        self.assertEqual(second.status, "DUPLICATE_SUPPRESSED")
+        self.assertIsNone(second.signal)
+
+    def test_series_moving_backwards_rejected(self):
+        st = m.PairState()
+        m.process_cycle(self.rows, self.now, "EURUSD_OTC", st)
+        with self.assertRaises(m.MalformedDataError):
+            short = self.rows[:-3]
+            m.process_cycle(short, now_after(short), "EURUSD_OTC", st)
+
+    def test_one_active_signal_per_pair(self):
+        st = m.PairState()
+        st.active_until = self.rows[-1]["from_time"] + 60 + 30   # still active when next entry would occur
+        res = m.process_cycle(self.rows, self.now, "EURUSD_OTC", st)
+        self.assertEqual(res.status, "ACTIVE_SIGNAL_BLOCK")
+        self.assertIsNone(res.signal)
+
+    def test_signal_allowed_when_previous_expired(self):
+        st = m.PairState()
+        st.active_until = self.rows[-1]["from_time"] + 60       # expires exactly at this entry
+        self.assertEqual(m.process_cycle(self.rows, self.now, "EURUSD_OTC", st).status, "SIGNAL")
+
+    def test_active_window_set_after_signal(self):
+        st = m.PairState()
+        res = m.process_cycle(self.rows, self.now, "EURUSD_OTC", st)
+        self.assertEqual(st.active_until, self.rows[-1]["from_time"] + 60 + 120)
+        self.assertEqual(res.signal.sim_expiry_utc, m.iso_utc(st.active_until))
+
+    def test_pairs_have_independent_state(self):
+        a, b = m.PairState(), m.PairState()
+        m.process_cycle(self.rows, self.now, "EURUSD_OTC", a)
+        self.assertEqual(m.process_cycle(self.rows, self.now, "GBPUSD_OTC", b).status, "SIGNAL")
+
+
+# ---------------------------------------------------------------- backtest / settlement
+class BacktestTests(unittest.TestCase):
+    def test_settle_win_loss_tie(self):
+        def fut(o, c):
+            return [m.Candle(T0 + 60, o, max(o, c), min(o, c), o), m.Candle(T0 + 120, o, max(o, c), min(o, c), c)]
+        win = m.settle_proxy(T0, "CALL", fut(1.0, 1.1))
+        loss = m.settle_proxy(T0, "PUT", fut(1.0, 1.1))
+        tie = m.settle_proxy(T0, "CALL", fut(1.0, 1.0))
+        self.assertEqual((win["outcome_proxy"], win["net_pnl_proxy_usd"]), ("WIN", 0.84))
+        self.assertEqual((loss["outcome_proxy"], loss["net_pnl_proxy_usd"]), ("LOSS", -1.0))
+        self.assertEqual((tie["outcome_proxy"], tie["net_pnl_proxy_usd"]), ("TIE", 0.0))
+        self.assertIn("NOT_BROKER", win["settlement_type"])
+
+    def test_settle_requires_contiguous_future(self):
+        bad = [m.Candle(T0 + 60, 1, 1, 1, 1), m.Candle(T0 + 300, 1, 1, 1, 1)]
+        with self.assertRaises(m.DataError):
+            m.settle_proxy(T0, "CALL", bad)
+        with self.assertRaises(m.DataError):
+            m.settle_proxy(T0, "CALL", bad[:1])
+
+    def test_backtest_spacing_and_stats(self):
+        cs = m.normalize_candles(gen_rows(3, 0.00004, n=400))
+        recs = m.run_backtest(cs)
+        self.assertGreater(len(recs), 0)
+        times = [m.epoch_seconds(r["signal_candle_open_utc"]) for r in recs]
+        self.assertTrue(all(b - a >= 120 for a, b in zip(times, times[1:])))   # never overlapping
+        stats = m.summarize_records(recs)
+        self.assertEqual(stats["trades"], len(recs))
+        self.assertAlmostEqual(stats["break_even_win_rate"], 0.5435, places=4)
+        self.assertIn("prove nothing", stats["warning"])
+
+    def test_backtest_skips_short_runs(self):
+        self.assertEqual(m.run_backtest(m.normalize_candles(flat_trend_rows(50))), [])
+
+    def test_break_even_constant(self):
+        self.assertAlmostEqual(m.BREAK_EVEN_WIN_RATE, 1 / 1.84, places=9)
+
+    def test_wilson(self):
+        lo, hi = m.wilson_interval(55, 100)
+        self.assertLess(lo, 0.55)
+        self.assertGreater(hi, 0.55)
+        self.assertEqual(m.wilson_interval(0, 0), (0.0, 1.0))
+
+
+# ---------------------------------------------------------------- catalogue
+class CatalogueTests(unittest.TestCase):
+    def test_documented_dict_keyed_by_id(self):
+        cat = {76: {"ticker": "EURUSD-OTC", "is_open": True, "profit_percent": 84},
+               81: {"ticker": "GBPUSD-OTC", "is_open": True},
+               1: {"ticker": "EURUSD", "is_open": True}}
+        self.assertEqual(m.resolve_otc_active_id(cat, "EURUSD_OTC"), 76)
+
+    def test_string_keys_and_front_prefix(self):
+        cat = {"76": {"name": "front.EURUSD-OTC"}}
+        self.assertEqual(m.resolve_otc_active_id(cat, "EURUSD_OTC"), 76)
+
+    def test_list_and_wrapper_shapes(self):
+        cat = {"actives": [{"name": "EURUSD-OTC", "id": 76}, {"name": "GBPUSD-OTC", "id": 81}]}
+        self.assertEqual(m.resolve_otc_active_id(cat, "EURUSD_OTC"), 76)
+        self.assertEqual(m.resolve_otc_active_id([{"name": "EURJPY-OTC", "active_id": 79}], "EURJPY_OTC"), 79)
+
+    def test_name_to_id_mapping_shape(self):
+        self.assertEqual(m.resolve_otc_active_id({"EURUSD-OTC": 76, "GBPUSD-OTC": 81}, "EURUSD_OTC"), 76)
+
+    def test_plain_pair_is_not_confused_with_otc(self):
+        with self.assertRaisesRegex(ValueError, "not found"):
+            m.resolve_otc_active_id({1: {"ticker": "EURUSD"}}, "EURUSD_OTC")
+
+    def test_missing_instrument(self):
+        with self.assertRaisesRegex(ValueError, "not found"):
+            m.resolve_otc_active_id({81: {"ticker": "GBPUSD-OTC"}}, "EURUSD_OTC")
+
+    def test_ambiguous(self):
+        cat = {"actives": [{"name": "EURUSD-OTC", "id": 76}, {"name": "EURUSD-OTC", "id": 99}]}
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            m.resolve_otc_active_id(cat, "EURUSD_OTC")
+
+    def test_conflicting_key_and_id(self):
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            m.resolve_otc_active_id({76: {"ticker": "EURUSD-OTC", "id": 77}}, "EURUSD_OTC")
+
+    def test_closed_or_suspended_rejected(self):
+        for entry in ({"ticker": "EURUSD-OTC", "is_open": False}, {"ticker": "EURUSD-OTC", "suspended": True}):
+            with self.assertRaisesRegex(ValueError, "closed"):
+                m.resolve_otc_active_id({76: entry}, "EURUSD_OTC")
+
+    def test_empty_and_non_otc_target(self):
+        with self.assertRaises(m.CatalogueError):
+            m.resolve_otc_active_id({}, "EURUSD_OTC")
+        with self.assertRaises(m.CatalogueError):
+            m.resolve_otc_active_id({1: {"ticker": "EURUSD"}}, "EURUSD")
+
+
+# ---------------------------------------------------------------- safety
+FORBIDDEN = re.compile(r"(^|_)(buy|sell|place_order|open_position|execute_order|recovery|martingale|"
+                       r"stake_escalat\w*|buy_blitz|buy_digital)($|_)", re.I)
+
+
+class SafetyTests(unittest.TestCase):
+    def test_no_order_identifiers_in_code(self):
+        tree = ast.parse(MAIN_SRC.read_text(encoding="utf-8"))
+        hits = []
+        for node in ast.walk(tree):
+            names = []
+            if isinstance(node, ast.Name):
+                names.append(node.id)
+            elif isinstance(node, ast.Attribute):
+                names.append(node.attr)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.append(node.name)
+            elif isinstance(node, ast.arg):
+                names.append(node.arg)
+            for n in names:
+                if FORBIDDEN.search(n):
+                    hits.append((n, getattr(node, "lineno", "?")))
+        self.assertEqual(hits, [])
+
+    def test_no_order_strings_called_dynamically(self):
+        tree = ast.parse(MAIN_SRC.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("getattr", "eval", "exec"):
+                if node.func.id in ("eval", "exec"):
+                    self.fail("eval/exec not allowed")
+                # getattr only with the literal allow-listed names
+                arg = node.args[1] if len(node.args) > 1 else None
+                self.assertTrue(isinstance(arg, ast.Constant) and arg.value in
+                                ("close", "model_dump", "dict", "_asdict", "get_all_actives_status",
+                                 "get_actives", "IQOption", "Candle", "model_fields", "__annotations__",
+                                 "annotation") or isinstance(arg, ast.Name),
+                                f"unexpected getattr at line {node.lineno}")
+
+    def test_no_spikefade_reference(self):
+        text = MAIN_SRC.read_text(encoding="utf-8").lower()
+        self.assertNotIn("spikefade", text)
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                self.assertFalse(any("spike" in a.name for a in node.names))
+            if isinstance(node, ast.ImportFrom):
+                self.assertNotIn("spike", node.module or "")
+
+    def test_facade_blocks_everything_else(self):
+        class Broker:
+            calls = []
+            def __getattr__(self, name):
+                raise AssertionError(name)
+            async def start(self): pass
+        facade = m.ReadOnlyIQ(Broker())
+        for name in ("buy_blitz", "buy", "sell", "place_order", "open_position", "execute_order", "ws", "_c2"):
+            with self.assertRaises(AttributeError):
+                getattr(facade, name)
+        with self.assertRaises(AttributeError):
+            facade.anything = 1
+
+    def test_stake_is_constant_no_escalation_api(self):
+        self.assertEqual(m.STAKE, 1.0)
+        src = MAIN_SRC.read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r"STAKE\s*=", src)), 1)
+
+    def test_stdlib_only_imports(self):
+        tree = ast.parse(MAIN_SRC.read_text(encoding="utf-8"))
+        allowed = {"argparse", "asyncio", "csv", "datetime", "inspect", "json", "logging", "math", "os", "re",
+                   "sys", "time", "dataclasses", "pathlib", "typing", "__future__", "importlib", "myiq"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    self.assertIn(a.name.split(".")[0], allowed)
+            elif isinstance(node, ast.ImportFrom):
+                self.assertIn((node.module or "").split(".")[0], allowed)
+
+    def test_no_secrets_in_package_sources(self):
+        for p in HERE.glob("*.py"):
+            self.assertIsNone(re.search(r"(password|passwd|secret|token)\s*=\s*['\"][^'\"]+['\"]", p.read_text(), re.I), p.name)
+
+
+# ---------------------------------------------------------------- reliability (fake broker)
+class FakeBroker:
+    """Scripted read-only stand-in for the myiq client."""
+    def __init__(self, catalogue=None, fetch_script=None, start_error=None, start_hang=False):
+        self.catalogue_data = catalogue if catalogue is not None else {76: {"ticker": "EURUSD-OTC", "is_open": True}}
+        self.script = list(fetch_script or [])
+        self.start_error, self.start_hang = start_error, start_hang
+        self.starts = self.closes = self.fetches = 0
+        self.order_calls = 0
+
+    async def start(self):
+        self.starts += 1
+        if self.start_hang:
+            await asyncio.sleep(3600)
+        if self.start_error:
+            raise self.start_error
+
+    async def close(self):
+        self.closes += 1
+
+    async def get_actives(self, kind):
+        return self.catalogue_data
+
+    async def fetch_candles(self, active_id, duration, total):
+        self.fetches += 1
+        item = self.script.pop(0) if self.script else self.script_default()
+        if isinstance(item, BaseException):
+            raise item
+        return item() if callable(item) else item
+
+    def script_default(self):
+        raise ConnectionError("script exhausted")
+
+    def buy_blitz(self, *a, **k):  # must never be reached
+        self.order_calls += 1
+        raise AssertionError("ORDER PATH REACHED")
+
+
+class Clock:
+    def __init__(self, start): self.t = float(start)
+    def __call__(self): return self.t
+    async def sleep(self, s): self.t += s
+
+
+def poll_args(tmp, cycles=3, **kw):
+    d = dict(pair="EURUSD_OTC", catalogue="turbo", cycles=cycles, limit=150, poll_offset=5.0,
+             max_runtime=1800.0, output_dir=Path(tmp))
+    d.update(kw)
+    return SimpleNamespace(**d)
+
+
+class ReliabilityTests(unittest.TestCase):
+    def run_poll(self, broker_factory, cycles=3, clock_start=None, **kw):
+        rows = gen_rows(3, 0.00004)[:120]
+        start = clock_start if clock_start is not None else rows[-1]["from_time"] + 65
+        clock = self.clock = Clock(start)
+        tmp = tempfile.mkdtemp()
+        with self.assertLogs("iq_otc_trend_rider", level="INFO") as cm:
+            code = asyncio.run(m.run_poll(poll_args(tmp, cycles, **kw),
+                                          client_factory=lambda: m.ReadOnlyIQ(broker_factory()),
+                                          clock=clock, sleeper=clock.sleep))
+        summary = json.loads((Path(tmp) / "poll_summary.json").read_text())
+        return code, summary, "\n".join(cm.output), Path(tmp)
+
+    def good_rows(self):
+        return gen_rows(3, 0.00004)[:120]
+
+    def test_happy_path_signal_then_duplicate_and_no_orders(self):
+        rows = self.good_rows()
+        broker = FakeBroker(fetch_script=[rows, rows])
+        code, summary, logs, tmp = self.run_poll(lambda: broker, cycles=2)
+        self.assertEqual(code, 0)
+        self.assertEqual(summary["signals"], 1)
+        self.assertEqual(summary["duplicates_suppressed"], 1)
+        self.assertEqual(summary["order_count"], 0)
+        self.assertEqual(broker.order_calls, 0)
+        self.assertIn("NO_ORDER_PLACED", logs)
+        self.assertTrue((tmp / "trend_rider_dry_signals.csv").exists())
+        self.assertEqual(broker.closes, 1)
+
+    def test_auth_failure_visible_no_signal(self):
+        broker = FakeBroker(start_error=PermissionError("bad creds hunter2"))
+        code, summary, logs, _ = self.run_poll(lambda: broker, cycles=2)
+        self.assertEqual(code, 1)
+        self.assertEqual(summary["aborted"], "AUTH_OR_CONNECT_FAIL")
+        self.assertEqual(summary["signals"], 0)
+        self.assertEqual(broker.fetches, 0)
+        self.assertIn("AUTH_OR_CONNECT_FAIL", logs)
+
+    def test_credentials_are_redacted(self):
+        self.assertEqual(m.redact("login hunter2 failed", ("hunter2", None)), "login *** failed")
+
+    def test_start_timeout(self):
+        orig = m.CONNECT_TIMEOUT
+        m.CONNECT_TIMEOUT = 0.05
+        try:
+            broker = FakeBroker(start_hang=True)
+            code, summary, logs, _ = self.run_poll(lambda: broker, cycles=1)
+        finally:
+            m.CONNECT_TIMEOUT = orig
+        self.assertEqual(code, 1)
+        self.assertEqual(summary["aborted"], "AUTH_OR_CONNECT_FAIL")
+        self.assertIn("Timed out", logs)
+
+    def test_instrument_missing_from_catalogue(self):
+        broker = FakeBroker(catalogue={81: {"ticker": "GBPUSD-OTC"}})
+        code, summary, logs, _ = self.run_poll(lambda: broker, cycles=1)
+        self.assertEqual((code, summary["aborted"]), (1, "CATALOGUE_FAIL"))
+        self.assertEqual(broker.fetches, 0)
+        self.assertIn("not found", logs)
+
+    def test_instrument_closed(self):
+        broker = FakeBroker(catalogue={76: {"ticker": "EURUSD-OTC", "is_open": False}})
+        code, summary, _, _ = self.run_poll(lambda: broker, cycles=1)
+        self.assertEqual((code, summary["aborted"]), (1, "CATALOGUE_FAIL"))
+
+    def test_empty_candle_response(self):
+        broker = FakeBroker(fetch_script=[[]])
+        code, summary, logs, _ = self.run_poll(lambda: broker, cycles=1)
+        self.assertEqual(code, 1)
+        self.assertEqual(summary["failures_by_category"], {"EMPTY": 1})
+        self.assertEqual(summary["signals"], 0)
+
+    def test_api_timeout_then_reconnect_then_recovery(self):
+        rows = self.good_rows()
+        brokers = []
+
+        def factory():
+            def fresh():   # same values, timestamps re-based to the (advancing) fake clock
+                last_open = (int(self.clock.t) // 60 - 1) * 60
+                return gen_rows(3, 0.00004)[:120] and gen_rows(3, 0.00004, n=120, start=last_open - 119 * 60)
+            b = FakeBroker(fetch_script=[TimeoutError("t1"), TimeoutError("t2")] if not brokers else [fresh])
+            brokers.append(b)
+            return b
+        code, summary, logs, _ = self.run_poll(factory, cycles=3)
+        self.assertEqual(summary["reconnects"], 1)
+        self.assertEqual(len(brokers), 2)
+        self.assertEqual(brokers[0].closes, 1)
+        self.assertEqual(summary["failures_by_category"].get("TRANSPORT_FAIL"), 2)
+        self.assertIn("RECONNECT attempt=1", logs)
+        self.assertEqual(summary["signals"], 1)   # recovered; signal only from valid data
+        self.assertEqual(code, 0)
+
+    def test_websocket_disconnect_all_cycles_fail_exit_nonzero(self):
+        broker = FakeBroker(fetch_script=[ConnectionResetError("ws closed")] * 10)
+        code, summary, logs, _ = self.run_poll(lambda: broker, cycles=3)
+        self.assertEqual(code, 1)
+        self.assertEqual(summary["signals"], 0)
+        self.assertIn("TRANSPORT_FAIL", logs)
+
+    def test_reconnect_limit_aborts(self):
+        brokers = []
+
+        def factory():
+            b = FakeBroker(fetch_script=[ConnectionResetError("x")] * 50)
+            brokers.append(b)
+            return b
+        code, summary, logs, _ = self.run_poll(factory, cycles=30)
+        self.assertEqual(code, 1)
+        self.assertEqual(summary["aborted"], "RECONNECT_LIMIT")
+        self.assertEqual(summary["reconnects"], m.MAX_RECONNECTS)
+
+    def test_malformed_candle_no_signal(self):
+        rows = self.good_rows()
+        rows[50]["high"] = rows[50]["low"] - 0.01
+        code, summary, logs, _ = self.run_poll(lambda: FakeBroker(fetch_script=[rows]), cycles=1)
+        self.assertEqual(summary["failures_by_category"], {"MALFORMED": 1})
+        self.assertEqual(summary["signals"], 0)
+
+    def test_duplicate_and_out_of_order_timestamps(self):
+        dup = self.good_rows()
+        dup[60] = dict(dup[59])
+        ooo = self.good_rows()
+        ooo[70], ooo[71] = ooo[71], ooo[70]
+        for rows in (dup, ooo):
+            code, summary, _, _ = self.run_poll(lambda r=rows: FakeBroker(fetch_script=[r]), cycles=1)
+            self.assertEqual(summary["failures_by_category"], {"MALFORMED": 1})
+            self.assertEqual(summary["signals"], 0)
+
+    def test_stale_data_no_signal(self):
+        rows = self.good_rows()
+        code, summary, _, _ = self.run_poll(lambda: FakeBroker(fetch_script=[rows]), cycles=1,
+                                            clock_start=rows[-1]["from_time"] + 900)
+        self.assertEqual(summary["failures_by_category"], {"STALE": 1})
+        self.assertEqual(summary["signals"], 0)
+
+    def test_session_gap_logged_as_gap_not_malformed(self):
+        rows = self.good_rows()
+        del rows[100:104]
+        code, summary, logs, _ = self.run_poll(lambda: FakeBroker(fetch_script=[rows]), cycles=1,
+                                               clock_start=rows[-1]["from_time"] + 65)
+        self.assertEqual(summary["failures_by_category"], {"SESSION_GAP": 1})
+        self.assertIn("SESSION_GAP", logs)
+        self.assertNotIn("MALFORMED", logs)
+
+    def test_workflow_runtime_limit_stops_safely(self):
+        rows = self.good_rows()
+        broker = FakeBroker(fetch_script=[rows] * 10)
+        code, summary, logs, _ = self.run_poll(lambda: broker, cycles=10, max_runtime=100.0)
+        self.assertEqual(summary["aborted"], "RUNTIME_LIMIT")
+        self.assertEqual(code, 1)
+        self.assertIn("WORKFLOW_RUNTIME_LIMIT", logs)
+        self.assertLess(broker.fetches, 10)
+        self.assertEqual(broker.closes, 1)
+
+    def test_raw_shape_evidence_recorded(self):
+        rows = [dict(r, id=1_000_000 + i) for i, r in enumerate(self.good_rows())]
+        code, summary, logs, _ = self.run_poll(lambda: FakeBroker(fetch_script=[rows]), cycles=1)
+        shape = summary["raw_shape"]
+        self.assertTrue(shape["has_from_time"] and shape["has_id_field"])
+        self.assertEqual(shape["last_open_field_used"], "from_time")
+        self.assertFalse(shape["last_raw_candle_still_forming"])
+        self.assertIn("RAW_SHAPE", logs)
+
+    def test_poll_alignment(self):
+        self.assertAlmostEqual(m.seconds_until_next_poll(T0 + 10, 5), 55.0)
+        self.assertAlmostEqual(m.seconds_until_next_poll(T0 + 62, 5), 3.0)
+        self.assertGreaterEqual(m.seconds_until_next_poll(T0 + 59.99, 5), 5.0)
+
+    def test_missing_credentials_without_factory(self):
+        import os
+        for k in ("IQ_EMAIL", "IQ_PASS"):
+            os.environ.pop(k, None)
+        with self.assertRaises(RuntimeError):
+            asyncio.run(m.run_poll(poll_args(tempfile.mkdtemp())))
+
+
+class CliTests(unittest.TestCase):
+    def test_offline_mode_roundtrip(self):
+        tmp = Path(tempfile.mkdtemp())
+        rows = gen_rows(3, 0.00004, n=400)
+        with (tmp / "c.csv").open("w", newline="") as fh:
+            import csv
+            w = csv.DictWriter(fh, fieldnames=["from_time", "open", "high", "low", "close"])
+            w.writeheader()
+            w.writerows(rows)
+        code = m.main(["--mode", "offline", "--csv", str(tmp / "c.csv"), "--output-dir", str(tmp / "out")])
+        self.assertEqual(code, 0)
+        self.assertTrue((tmp / "out" / "trend_rider_simulated_ledger.csv").exists())
+        self.assertTrue(json.loads((tmp / "out" / "offline_summary.json").read_text())["trades"] >= 1)
+
+    def test_offline_bad_csv_fails_closed(self):
+        tmp = Path(tmp_dir := tempfile.mkdtemp())
+        (tmp / "c.csv").write_text("id,open,high,low,close\n1,1,1,1,1\n")
+        self.assertEqual(m.main(["--mode", "offline", "--csv", str(tmp / "c.csv"), "--output-dir", str(tmp / "o")]), 1)
+
+    def test_inspect_mode_without_myiq_does_not_crash(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.assertEqual(m.main(["--mode", "inspect", "--output-dir", str(tmp)]), 0)
+        report = json.loads((tmp / "api_inspection.json").read_text())
+        self.assertIn("python", report)
+
+    def test_argument_limits(self):
+        with self.assertRaises(SystemExit):
+            m.main(["--cycles", "0"])
+        with self.assertRaises(SystemExit):
+            m.main(["--limit", "50"])
+        with self.assertRaises(SystemExit):
+            m.main(["--pair", "BTCUSD"])
+
+
+# ---------------------------------------------------------------- workflow / package files
+class WorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import yaml
+        except ImportError:
+            raise unittest.SkipTest("PyYAML not installed")
+        path = HERE / ".github" / "workflows" / "iq-otc-trend-rider-dry.yml"
+        if not path.exists():
+            raise unittest.SkipTest("workflow file not present in this layout")
+        cls.text = path.read_text(encoding="utf-8")
+        cls.wf = yaml.safe_load(cls.text)
+
+    def test_valid_and_read_only_permissions(self):
+        self.assertEqual(self.wf["permissions"], {"contents": "read"})
+        trig = self.wf.get("on", self.wf.get(True))
+        self.assertIn("workflow_dispatch", trig)
+
+    def test_timeout_and_python(self):
+        job = next(iter(self.wf["jobs"].values()))
+        self.assertLessEqual(job["timeout-minutes"], 45)
+        py = [s for s in job["steps"] if "setup-python" in s.get("uses", "")][0]
+        self.assertEqual(str(py["with"]["python-version"]), "3.12")
+
+    def test_secrets_only_in_poll_step(self):
+        job = next(iter(self.wf["jobs"].values()))
+        holders = [s["name"] for s in job["steps"] if "secrets." in json.dumps(s)]
+        self.assertEqual(len(holders), 1)
+        self.assertNotIn("echo", "".join(s.get("run", "") for s in job["steps"] if "secrets." in json.dumps(s)).lower().split("python")[0])
+
+    def test_no_order_words_in_workflow(self):
+        self.assertIsNone(re.search(r"\b(buy|sell|place_order|martingale)\b", self.text, re.I))
+
+    def test_requirements_pinned(self):
+        req = (HERE / "requirements.txt").read_text()
+        self.assertIn("myiq==0.1.3", req)
+        for line in req.splitlines():
+            if line.strip() and not line.startswith("#"):
+                self.assertIn("==", line)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
