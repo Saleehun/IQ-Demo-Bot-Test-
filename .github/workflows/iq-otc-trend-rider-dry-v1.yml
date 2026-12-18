@@ -1,0 +1,87 @@
+
+name: IQ OTC Trend Rider DRY V1
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "offline = uploaded CSV; poll = read-only IQ candle polling"
+        required: true
+        default: "offline"
+        type: choice
+        options:
+          - offline
+          - poll
+      cycles:
+        description: "Number of read-only polling cycles (poll mode only)"
+        required: true
+        default: "1"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iq-otc-trend-rider-dry-v1
+  cancel-in-progress: false
+
+jobs:
+  dry-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pandas numpy myiq==0.1.3
+
+      - name: Python syntax check
+        run: |
+          python -m py_compile \
+            iq_otc_trend_rider_dry_v1.py \
+            test_iq_otc_trend_rider_dry_v1.py
+
+      - name: Offline unit tests
+        run: |
+          python -m unittest -v \
+            test_iq_otc_trend_rider_dry_v1.py
+
+      - name: Run DRY strategy
+        env:
+          IQ_EMAIL: ${{ secrets.IQ_EMAIL }}
+          IQ_PASS: ${{ secrets.IQ_PASS }}
+          IQ_ACTIVE_ID: "1861"
+        run: |
+          if [ "${{ inputs.mode }}" = "poll" ]; then
+            python iq_otc_trend_rider_dry_v1.py \
+              --mode poll \
+              --cycles "${{ inputs.cycles }}"
+          else
+            if [ -f data/candles.csv ]; then
+              python iq_otc_trend_rider_dry_v1.py \
+                --mode offline \
+                --csv data/candles.csv
+            else
+              echo "No data/candles.csv found."
+              echo "Unit tests passed; offline strategy run skipped."
+            fi
+          fi
+
+      - name: Upload DRY logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iq-otc-trend-rider-dry-v1-logs
+          path: logs/
+          if-no-files-found: ignore
+          retention-days: 14
