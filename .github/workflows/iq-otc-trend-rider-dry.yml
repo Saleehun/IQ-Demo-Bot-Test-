@@ -1,0 +1,79 @@
+name: IQ OTC Trend Rider DRY (final)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "inspect = record myiq API (no login); poll = read-only live candles; offline = data/candles.csv"
+        required: true
+        default: "inspect"
+        type: choice
+        options: [inspect, poll, offline]
+      pair:
+        description: "OTC pair"
+        required: true
+        default: "EURUSD_OTC"
+        type: choice
+        options: [EURUSD_OTC, GBPUSD_OTC, USDJPY_OTC, AUDUSD_OTC, EURJPY_OTC]
+      cycles:
+        description: "Poll cycles, 1-30 (one per minute)"
+        required: true
+        default: "5"
+        type: string
+      catalogue:
+        description: "Instrument type for the catalogue lookup"
+        required: true
+        default: "turbo"
+        type: choice
+        options: [turbo, binary]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iq-otc-trend-rider-dry-final
+  cancel-in-progress: false
+
+jobs:
+  dry-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Syntax check
+        run: python -m py_compile iq_otc_trend_rider_dry.py test_iq_otc_trend_rider_dry.py
+
+      - name: Offline unit tests
+        run: python -m unittest -v test_iq_otc_trend_rider_dry
+
+      - name: Run selected mode (read-only, no orders)
+        env:
+          IQ_EMAIL: ${{ secrets.IQ_EMAIL }}
+          IQ_PASS: ${{ secrets.IQ_PASS }}
+        run: |
+          python iq_otc_trend_rider_dry.py \
+            --mode "${{ inputs.mode }}" \
+            --pair "${{ inputs.pair }}" \
+            --cycles "${{ inputs.cycles }}" \
+            --catalogue "${{ inputs.catalogue }}"
+
+      - name: Upload logs and evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iq-otc-trend-rider-dry-evidence
+          path: logs/
+          if-no-files-found: ignore
+          retention-days: 30
