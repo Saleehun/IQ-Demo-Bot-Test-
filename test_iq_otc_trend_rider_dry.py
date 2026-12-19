@@ -911,6 +911,83 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(m.main(["--mode", "scan", "--cycles", "1", "--output-dir", tempfile.mkdtemp()]), 2)
 
 
+
+class ForwardLedgerTests(unittest.TestCase):
+    CAT = {76: {"ticker": "EURUSD-OTC", "is_open": True}}
+
+    def run_two_cycles(self, rows):
+        s_idx = 135
+        clock = Clock(rows[s_idx]["from_time"] + 65)
+        calls = {"n": 0}
+
+        def handler():
+            calls["n"] += 1
+            return rows[:136] if calls["n"] == 1 else rows[:138]
+
+        async def sleeper(_):
+            clock.t = rows[137]["from_time"] + 65
+        broker = FakeMultiBroker(self.CAT, {76: handler})
+        tmp = tempfile.mkdtemp()
+        with self.assertLogs("iq_otc_trend_rider", level="INFO") as cm:
+            code = asyncio.run(m.run_scan(scan_args(tmp, 2), client_factory=lambda: m.ReadOnlyIQ(broker),
+                                          clock=clock, sleeper=sleeper))
+        summary = json.loads((Path(tmp) / "scan_summary.json").read_text())
+        return code, summary, "\n".join(cm.output), Path(tmp), broker
+
+    def test_signal_is_settled_by_proxy_after_two_candles(self):
+        rows = gen_rows(3, 0.00004, n=140)
+        code, summary, logs, tmp, broker = self.run_two_cycles(rows)
+        self.assertEqual(code, 0)
+        import csv
+        with (tmp / "scan_forward_ledger.csv").open() as fh:
+            ledger = list(csv.DictReader(fh))
+        self.assertEqual(len(ledger), 1)
+        row = ledger[0]
+        self.assertEqual(row["pair"], "EURUSD_OTC")
+        self.assertEqual(row["signal_candle_open_utc"], m.iso_utc(rows[135]["from_time"]))
+        entry, exit_ = rows[136]["open"], rows[137]["close"]
+        won = exit_ > entry          # the idx-135 signal is a CALL (see end-to-end test)
+        self.assertEqual(row["direction"], "CALL")
+        self.assertEqual(row["outcome_proxy"], "WIN" if won else ("TIE" if exit_ == entry else "LOSS"))
+        self.assertAlmostEqual(float(row["entry_proxy_open"]), entry)
+        self.assertIn("NOT_BROKER", row["settlement_type"])
+        self.assertIn("DRY_SETTLED", logs)
+        self.assertEqual(summary["forward_test"]["trades"], 1)
+        self.assertEqual(summary["order_count"], 0)
+        self.assertEqual(broker.order_calls, 0)
+
+    def test_signal_still_pending_when_run_ends_early(self):
+        rows = gen_rows(3, 0.00004, n=140)
+        clock = Clock(rows[135]["from_time"] + 65)
+        broker = FakeMultiBroker(self.CAT, {76: lambda: rows[:136]})
+        tmp = tempfile.mkdtemp()
+        with self.assertLogs("iq_otc_trend_rider", level="INFO"):
+            asyncio.run(m.run_scan(scan_args(tmp, 1), client_factory=lambda: m.ReadOnlyIQ(broker),
+                                   clock=clock, sleeper=clock.sleep))
+        summary = json.loads((Path(tmp) / "scan_summary.json").read_text())
+        self.assertEqual(summary["signals"], 1)
+        self.assertEqual(summary["forward_test"]["trades"], 0)
+        self.assertEqual(summary["forward_test"]["unsettled_pending"], 1)
+        self.assertTrue((Path(tmp) / "scan_forward_ledger.csv").read_text().startswith("pair,"))
+
+    def test_unsettled_signal_dropped_with_warning(self):
+        rows = [dict(r) for r in gen_rows(3, 0.00004, n=136)]
+        pending = [{"pair": "EURUSD_OTC", "ts": rows[135]["from_time"] - 600, "direction": "CALL"}]
+        ledger = []
+        with self.assertLogs("iq_otc_trend_rider", level="WARNING") as cm:
+            m._settle_pending(pending, ledger, "EURUSD_OTC", rows[:60], rows[59]["from_time"] + 5000)
+        self.assertEqual((pending, ledger), ([], []))
+        self.assertIn("DRY_UNSETTLED", cm.output[0])
+
+    def test_other_pairs_pending_untouched(self):
+        rows = gen_rows(3, 0.00004, n=140)
+        pending = [{"pair": "GBPUSD_OTC", "ts": rows[100]["from_time"], "direction": "PUT"}]
+        ledger = []
+        m._settle_pending(pending, ledger, "EURUSD_OTC", rows, rows[-1]["from_time"] + 70)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(ledger, [])
+
+
 # ---------------------------------------------------------------- safety
 FORBIDDEN = re.compile(r"(^|_)(buy|sell|place_order|open_position|execute_order|recovery|martingale|"
                        r"stake_escalat\w*|buy_blitz|buy_digital)($|_)", re.I)
