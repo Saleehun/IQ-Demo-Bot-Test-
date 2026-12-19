@@ -1229,6 +1229,44 @@ async def run_poll(args: Any, client_factory: Optional[Callable[[], Any]] = None
 # --------------------------------------------------------------------------
 # Multi-pair scan (read-only, DRY signals only)
 # --------------------------------------------------------------------------
+FORWARD_LEDGER_FIELDS = ["pair", "signal_candle_open_utc", "direction", "entry_proxy_open",
+                         "expiry_proxy_close", "stake_usd", "payout_rate", "outcome_proxy",
+                         "net_pnl_proxy_usd", "settlement_type"]
+UNSETTLED_AFTER_SECONDS = 600
+
+
+def _settle_pending(pending: list, ledger: list, pair: str, raw: Any, now: float) -> None:
+    """Score DRY signals of `pair` once both settlement candles are closed in the fresh data.
+
+    Entry proxy = open of the candle after the signal candle; exit proxy = close of the one
+    after that (the two-minute expiry). Read-only bookkeeping: nothing is sent anywhere.
+    """
+    mine = [q for q in pending if q["pair"] == pair]
+    if not mine:
+        return
+    try:
+        by_ts = {c.ts: c for c in closed_candles(normalize_candles(raw), now)}
+    except DataError:
+        return
+    for q in mine:
+        c1, c2 = by_ts.get(q["ts"] + TIMEFRAME_SECONDS), by_ts.get(q["ts"] + 2 * TIMEFRAME_SECONDS)
+        if c1 is not None and c2 is not None:
+            try:
+                rec = settle_proxy(q["ts"], q["direction"], [c1, c2])
+            except DataError:
+                pending.remove(q)
+                continue
+            rec["pair"] = pair
+            ledger.append({k: rec[k] for k in FORWARD_LEDGER_FIELDS})
+            pending.remove(q)
+            LOG.info("DRY_SETTLED pair=%s direction=%s outcome_proxy=%s signal_candle=%s", pair,
+                     q["direction"], rec["outcome_proxy"], rec["signal_candle_open_utc"])
+        elif now - (q["ts"] + 3 * TIMEFRAME_SECONDS) > UNSETTLED_AFTER_SECONDS:
+            pending.remove(q)
+            LOG.warning("DRY_UNSETTLED pair=%s signal_candle=%s settlement candles never appeared",
+                        pair, iso_utc(q["ts"]))
+
+
 async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None,
                    clock: Callable[[], float] = time.time,
                    sleeper: Callable[[float], Any] = asyncio.sleep) -> int:
@@ -1247,6 +1285,8 @@ async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None
                      "skipped_pairs": {}, "per_pair": {}}
     states: dict = {}
     signal_rows: list = []
+    pending: list = []          # DRY signals waiting for their two settlement candles
+    ledger: list = []           # forward-test results (candle-proxy, NOT broker settlement)
     started = clock()
     client = None
     pairs: list = []
@@ -1347,11 +1387,14 @@ async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None
                     continue
                 ok_pairs += 1
                 st["cycles_ok"] += 1
+                _settle_pending(pending, ledger, pair, raw, now)
                 if result.status == "SIGNAL":
                     st["signals"] += 1
                     cycle_signals += 1
                     summary["signals"] += 1
                     sig = result.signal
+                    pending.append({"pair": pair, "ts": int(epoch_seconds(sig.candle_open_utc)),
+                                    "direction": sig.direction})
                     LOG.info("DRY_SIGNAL pair=%s direction=%s candle=%s NO_ORDER_PLACED",
                              sig.pair, sig.direction, sig.candle_open_utc)
                     signal_rows.append(asdict(sig))
@@ -1396,6 +1439,12 @@ async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None
         await disconnect()
         if signal_rows:
             write_csv(out_dir / "trend_rider_dry_signals.csv", signal_rows)
+        summary["forward_test"] = dict(summarize_records(ledger), unsettled_pending=len(pending),
+                                       note="Candle-proxy outcomes of DRY signals; not broker settlement; "
+                                            "small samples prove nothing about profitability.")
+        write_csv(out_dir / "scan_forward_ledger.csv", ledger, None if ledger else FORWARD_LEDGER_FIELDS)
+        if ledger:
+            LOG.info("FORWARD_TEST %s", json.dumps(summary["forward_test"]))
         summary["exit_code"] = exit_code
         (out_dir / "scan_summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
         LOG.info("SUMMARY %s", json.dumps(summary, default=str))
