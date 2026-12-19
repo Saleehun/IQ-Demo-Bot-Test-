@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "inspect = record myiq API (no login); poll = read-only live candles; offline = data/candles.csv"
+        description: "scan = ALL open OTC forex pairs (read-only); poll = one pair; inspect = record myiq API (no login); offline = data/candles.csv"
         required: true
-        default: "inspect"
+        default: "scan"
         type: choice
-        options: [inspect, poll, offline]
+        options: [scan, poll, inspect, offline]
       pair:
-        description: "OTC pair"
+        description: "OTC pair (used by poll mode only; scan checks every open OTC forex pair)"
         required: true
         default: "EURUSD_OTC"
         type: choice
