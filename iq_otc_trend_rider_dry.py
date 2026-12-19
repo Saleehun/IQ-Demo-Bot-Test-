@@ -13,7 +13,8 @@ SAFETY CONTRACT
 Modes
   inspect  record the installed myiq API (signatures, Candle fields). No login.
   offline  run the strategy over a local candle CSV (simulated proxy ledger).
-  poll     read-only live candle polling, DRY signals only, no orders.
+  poll     read-only live candle polling of ONE pair, DRY signals only, no orders.
+  scan     read-only live scan of EVERY open OTC forex pair in the catalogue, DRY signals only.
 
 Standard library only (plus myiq for inspect/poll). Python 3.12.
 """
@@ -82,6 +83,12 @@ HISTORICAL_OTC_IDS = {
     "EURUSD_OTC": 76, "GBPUSD_OTC": 81, "USDJPY_OTC": 85,
     "AUDUSD_OTC": 2111, "EURJPY_OTC": 79,
 }
+# Scan mode
+FOREX_CURRENCIES = frozenset({
+    "USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD", "SEK", "NOK", "DKK", "SGD", "HKD",
+    "ZAR", "TRY", "MXN", "PLN", "CZK", "HUF", "CNH", "ILS", "THB"})
+SCAN_CATALOGUE_REFRESH_EVERY = 5    # re-read the catalogue every N cycles (pairs open/close)
+SCAN_CYCLE_BUDGET_SECONDS = 50.0    # stop fetching more pairs this cycle after this long
 NAN = float("nan")
 
 
@@ -503,6 +510,92 @@ def resolve_otc_instrument(catalogue: Any, pair: str) -> dict:
 
 def resolve_otc_active_id(catalogue: Any, pair: str) -> int:
     return resolve_otc_instrument(catalogue, pair)["active_id"]
+
+
+def describe_otc_catalogue(catalogue: Any, pair: str, max_items: int = 80) -> dict:
+    """Diagnostics for a failed/odd lookup: which OTC-like instruments exist, and why the
+    target may be missing. Names/flags only (no credentials, nothing personal)."""
+    target = _norm_name(pair)
+    base = target[:-3] if target.endswith("otc") else target
+    hist = HISTORICAL_OTC_IDS.get(pair)
+    otc_like, related, target_entries, hist_entry = [], [], [], None
+    seen = set()
+    for parent_key, mapping in _walk(catalogue):
+        names = [mapping[k] for k in NAME_KEYS if isinstance(mapping.get(k), str)]
+        if not names:
+            continue
+        norm = _norm_name(names[0])
+        ident = next((mapping[k] for k in ID_KEYS if mapping.get(k) is not None), None)
+        if ident is None and parent_key is not None and str(parent_key).isdigit():
+            ident = parent_key
+        flags = {k: mapping.get(k) for k in ("is_open", "market_open", "enabled", "suspended")
+                 if isinstance(mapping.get(k), bool)}
+        row = {"id": str(ident) if ident is not None else None, "ticker": names[0], **flags}
+        sig = (row["id"], row["ticker"])
+        if sig in seen:
+            continue
+        seen.add(sig)
+        if norm.endswith("otc"):
+            otc_like.append(row)
+        if base and base in norm and not norm.endswith("otc"):
+            related.append(row)
+        if any(_norm_name(n) == target for n in names):
+            schedule = mapping.get("schedule")
+            target_entries.append({**row, "schedule_preview": json.dumps(schedule, default=str)[:300]
+                                   if schedule is not None else None})
+        if hist is not None and row["id"] == str(hist):
+            hist_entry = row
+    return {"pair": pair, "otc_like_count": len(otc_like), "otc_like": otc_like[:max_items],
+            "non_otc_same_base": related[:10], "target_entries": target_entries,
+            "historical_id": hist, "historical_id_entry": hist_entry}
+
+
+def discover_otc_forex(catalogue: Any) -> tuple:
+    """Find every OTC forex pair in the catalogue. Returns (open_pairs, skipped).
+
+    open_pairs: list of {"pair": "EURUSD_OTC", "active_id": int}, sorted by pair.
+    skipped:    {pair_or_name: reason} for closed/suspended/ambiguous entries.
+    Forex = two known currency codes + OTC. Stocks, crypto, metals etc. are ignored.
+    """
+    found: dict = {}      # pair -> {id -> entry}
+    for parent_key, mapping in _walk(catalogue):
+        names = [mapping[k] for k in NAME_KEYS if isinstance(mapping.get(k), str)]
+        if not names:
+            continue
+        norm = _norm_name(names[0])
+        if not norm.endswith("otc") or len(norm) != 9:
+            continue
+        base = norm[:6].upper()
+        if base[:3] not in FOREX_CURRENCIES or base[3:] not in FOREX_CURRENCIES or base[:3] == base[3:]:
+            continue
+        ident = next((mapping[k] for k in ID_KEYS
+                      if mapping.get(k) is not None and not isinstance(mapping[k], (bool, dict, list, tuple))), None)
+        keyed = parent_key if (parent_key is not None and str(parent_key).isdigit()) else None
+        if ident is not None and keyed is not None and str(ident) != str(keyed):
+            found.setdefault(base + "_OTC", {})["CONFLICT"] = mapping
+            continue
+        ident = ident if ident is not None else keyed
+        if ident is None or not str(ident).isdigit() or int(ident) <= 0:
+            continue
+        found.setdefault(base + "_OTC", {})[str(int(ident))] = mapping
+    open_pairs, skipped = [], {}
+    for pair, ids in sorted(found.items()):
+        if "CONFLICT" in ids or len(ids) != 1:
+            skipped[pair] = "ambiguous catalogue entry"
+            continue
+        ident, entry = next(iter(ids.items()))
+        status = None
+        for key in OPEN_FLAG_KEYS:
+            if isinstance(entry.get(key), bool):
+                status = entry[key]
+                break
+        if entry.get("suspended") is True:
+            status = False
+        if status is False:
+            skipped[pair] = "closed/suspended"
+            continue
+        open_pairs.append({"pair": pair, "active_id": int(ident)})
+    return open_pairs, skipped
 
 
 # --------------------------------------------------------------------------
@@ -1021,7 +1114,13 @@ async def run_poll(args: Any, client_factory: Optional[Callable[[], Any]] = None
         catalogue = await client.catalogue(args.catalogue)
         LOG.info("CATALOGUE_SHAPE type=%s size=%s", type(catalogue).__name__,
                  len(catalogue) if hasattr(catalogue, "__len__") else "n/a")
-        instrument = resolve_otc_instrument(catalogue, args.pair)
+        try:
+            instrument = resolve_otc_instrument(catalogue, args.pair)
+        except CatalogueError:
+            diag = describe_otc_catalogue(catalogue, args.pair)
+            summary["catalogue_diagnostics"] = diag
+            LOG.error("CATALOGUE_DIAGNOSTICS %s", json.dumps(diag, default=str))
+            raise
         LOG.info("RESOLVED pair=%s active_id=%s open_status=%s entry_keys=%s", args.pair,
                  instrument["active_id"], instrument["open_status"], instrument["entry_keys"])
         expected = HISTORICAL_OTC_IDS.get(args.pair)
@@ -1128,11 +1227,187 @@ async def run_poll(args: Any, client_factory: Optional[Callable[[], Any]] = None
 
 
 # --------------------------------------------------------------------------
+# Multi-pair scan (read-only, DRY signals only)
+# --------------------------------------------------------------------------
+async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None,
+                   clock: Callable[[], float] = time.time,
+                   sleeper: Callable[[float], Any] = asyncio.sleep) -> int:
+    """Scan every open OTC forex pair each minute. One pair failing never stops the others."""
+    email, password = os.getenv("IQ_EMAIL"), os.getenv("IQ_PASS")
+    secrets = (email, password)
+    if client_factory is None:
+        if not email or not password:
+            raise RuntimeError("IQ_EMAIL and IQ_PASS secrets are required for scan mode")
+        client_factory = default_client_factory(email, password)
+    out_dir: Path = args.output_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary: dict = {"program_version": VERSION, "mode": "scan", "catalogue": args.catalogue,
+                     "order_count": 0, "cycles_requested": args.cycles, "cycles_ok": 0,
+                     "cycles_failed": 0, "signals": 0, "reconnects": 0, "aborted": None,
+                     "skipped_pairs": {}, "per_pair": {}}
+    states: dict = {}
+    signal_rows: list = []
+    started = clock()
+    client = None
+    pairs: list = []
+
+    def stats(pair: str, active_id: int) -> dict:
+        return summary["per_pair"].setdefault(pair, {
+            "active_id": active_id, "cycles_ok": 0, "failures": {}, "signals": 0,
+            "duplicates": 0, "active_blocks": 0, "no_signal_reasons": {}})
+
+    async def refresh() -> None:
+        nonlocal pairs
+        catalogue = await client.catalogue(args.catalogue)
+        found, skipped = discover_otc_forex(catalogue)
+        summary["skipped_pairs"] = skipped
+        if not found:
+            raise CatalogueError("No open OTC forex pairs found in the catalogue")
+        pairs = found
+        LOG.info("SCAN_PAIRS open=%d skipped=%d pairs=%s skipped_detail=%s", len(found), len(skipped),
+                 [p["pair"] for p in found], json.dumps(skipped))
+
+    async def connect() -> None:
+        nonlocal client
+        client = client_factory()
+        try:
+            await client.start()
+        except Exception as exc:
+            client = None
+            raise ConnectionError(f"AUTH_OR_CONNECT_FAIL {type(exc).__name__}: {redact(str(exc), secrets)}") from exc
+        LOG.info("CONNECTED websocket/auth ok (credentials not logged)")
+        await refresh()
+
+    async def disconnect() -> None:
+        nonlocal client
+        if client is not None:
+            try:
+                await client.close()
+                LOG.info("CLIENT_CLOSED")
+            except Exception as exc:
+                LOG.warning("CLIENT_CLOSE_FAIL %s", type(exc).__name__)
+            client = None
+
+    exit_code = 1
+    try:
+        try:
+            await connect()
+        except ConnectionError as exc:
+            LOG.error("%s", exc)
+            summary["aborted"] = "AUTH_OR_CONNECT_FAIL"
+            return 1
+        except Exception as exc:  # noqa: BLE001
+            LOG.error("CATALOGUE_FAIL detail=%s: %s", type(exc).__name__, redact(str(exc), secrets))
+            summary["aborted"] = "CATALOGUE_FAIL"
+            return 1
+
+        consecutive = 0
+        for cycle in range(1, args.cycles + 1):
+            if clock() - started > args.max_runtime:
+                LOG.error("WORKFLOW_RUNTIME_LIMIT reached after %d cycles; stopping safely", cycle - 1)
+                summary["aborted"] = "RUNTIME_LIMIT"
+                break
+            cycle_start = clock()
+            ok_pairs = failed_pairs = cycle_signals = 0
+            reasons: dict = {}
+            if cycle > 1 and (cycle - 1) % SCAN_CATALOGUE_REFRESH_EVERY == 0:
+                try:
+                    await refresh()
+                except Exception as exc:  # noqa: BLE001
+                    LOG.error("CATALOGUE_REFRESH_FAIL detail=%s: %s (keeping previous pair list)",
+                              type(exc).__name__, redact(str(exc), secrets))
+            for item in list(pairs):
+                pair, active_id = item["pair"], item["active_id"]
+                st = stats(pair, active_id)
+                if clock() - cycle_start > SCAN_CYCLE_BUDGET_SECONDS:
+                    LOG.warning("CYCLE_BUDGET_EXCEEDED cycle=%d: remaining pairs skipped this minute", cycle)
+                    break
+                state = states.setdefault(pair, PairState())
+                try:
+                    raw = await client.fetch_candles(active_id, args.limit)
+                    now = clock()
+                    if "raw_shape" not in summary:
+                        summary["raw_shape"] = describe_raw_shape(raw, now)
+                        LOG.info("RAW_SHAPE pair=%s %s", pair, json.dumps(summary["raw_shape"], default=str))
+                    result = process_cycle(raw, now, pair, state)
+                except DataError as exc:
+                    category = exc.category
+                    st["failures"][category] = st["failures"].get(category, 0) + 1
+                    failed_pairs += 1
+                    LOG.error("%s pair=%s detail=%s: %s", category, pair, type(exc).__name__,
+                              redact(str(exc), secrets))
+                    continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    st["failures"]["TRANSPORT_FAIL"] = st["failures"].get("TRANSPORT_FAIL", 0) + 1
+                    failed_pairs += 1
+                    LOG.error("TRANSPORT_FAIL pair=%s detail=%s: %s", pair, type(exc).__name__,
+                              redact(str(exc), secrets))
+                    continue
+                ok_pairs += 1
+                st["cycles_ok"] += 1
+                if result.status == "SIGNAL":
+                    st["signals"] += 1
+                    cycle_signals += 1
+                    summary["signals"] += 1
+                    sig = result.signal
+                    LOG.info("DRY_SIGNAL pair=%s direction=%s candle=%s NO_ORDER_PLACED",
+                             sig.pair, sig.direction, sig.candle_open_utc)
+                    signal_rows.append(asdict(sig))
+                elif result.status == "DUPLICATE_SUPPRESSED":
+                    st["duplicates"] += 1
+                elif result.status == "ACTIVE_SIGNAL_BLOCK":
+                    st["active_blocks"] += 1
+                    LOG.info("ACTIVE_SIGNAL_BLOCK pair=%s", pair)
+                else:
+                    st["no_signal_reasons"][result.reason] = st["no_signal_reasons"].get(result.reason, 0) + 1
+                    reasons[result.reason] = reasons.get(result.reason, 0) + 1
+            LOG.info("SCAN_CYCLE n=%d pairs_ok=%d pairs_failed=%d signals=%d no_signal_reasons=%s",
+                     cycle, ok_pairs, failed_pairs, cycle_signals, json.dumps(reasons, sort_keys=True))
+            if ok_pairs > 0:
+                consecutive = 0
+                summary["cycles_ok"] += 1
+            else:
+                consecutive += 1
+                summary["cycles_failed"] += 1
+                LOG.error("SCAN_CYCLE_FAILED n=%d no pair produced valid data", cycle)
+            if consecutive >= RECONNECT_AFTER_FAILURES and cycle < args.cycles:
+                if summary["reconnects"] >= MAX_RECONNECTS:
+                    LOG.error("RECONNECT_LIMIT reached; aborting safely")
+                    summary["aborted"] = "RECONNECT_LIMIT"
+                    break
+                summary["reconnects"] += 1
+                LOG.warning("RECONNECT attempt=%d after %d consecutive failed cycles",
+                            summary["reconnects"], consecutive)
+                await disconnect()
+                try:
+                    await connect()
+                    consecutive = 0
+                except Exception as exc:  # noqa: BLE001
+                    LOG.error("RECONNECT_FAIL detail=%s: %s", type(exc).__name__, redact(str(exc), secrets))
+                    summary["aborted"] = "RECONNECT_FAIL"
+                    break
+            if cycle < args.cycles:
+                await sleeper(seconds_until_next_poll(clock(), args.poll_offset))
+        exit_code = 0 if (summary["cycles_ok"] >= 1 and summary["aborted"] is None) else 1
+        return exit_code
+    finally:
+        await disconnect()
+        if signal_rows:
+            write_csv(out_dir / "trend_rider_dry_signals.csv", signal_rows)
+        summary["exit_code"] = exit_code
+        (out_dir / "scan_summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+        LOG.info("SUMMARY %s", json.dumps(summary, default=str))
+        LOG.info("DRY SCAN COMPLETE order_count=0")
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="IQ OTC Trend Rider read-only DRY runner")
-    p.add_argument("--mode", choices=("inspect", "offline", "poll"), default="offline")
+    p.add_argument("--mode", choices=("inspect", "offline", "poll", "scan"), default="offline")
     p.add_argument("--pair", choices=ALLOWED_PAIRS, default=os.getenv("IQ_OTC_PAIR") or "EURUSD_OTC")
     p.add_argument("--csv", type=Path, default=Path("data/candles.csv"))
     p.add_argument("--output-dir", type=Path, default=Path("logs"))
@@ -1189,6 +1464,8 @@ def main(argv: Optional[list] = None) -> int:
         return 0
 
     try:
+        if args.mode == "scan":
+            return asyncio.run(run_scan(args))
         return asyncio.run(run_poll(args))
     except RuntimeError as exc:
         LOG.error("CONFIG_FAIL %s", exc)
