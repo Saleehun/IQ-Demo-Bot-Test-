@@ -681,6 +681,236 @@ class LiveEvidenceShapeTests(unittest.TestCase):
         self.assertEqual((info["active_id"], info["open_status"]), (76, True))
 
 
+
+class CatalogueDiagnosticsTests(unittest.TestCase):
+    CAT = {
+        76: {"ticker": "EURUSD-OTC", "is_open": True},
+        81: {"ticker": "GBPUSD-OTC", "is_open": True},
+        79: {"ticker": "EURJPY-OTC", "is_open": False, "market_open": False, "schedule": [[1, 2], [3, 4]]},
+        5: {"ticker": "USDJPY", "is_open": True},
+    }
+
+    def test_missing_pair_diagnostics_list_alternatives(self):
+        d = m.describe_otc_catalogue(self.CAT, "USDJPY_OTC")
+        self.assertEqual(d["target_entries"], [])
+        self.assertEqual(d["otc_like_count"], 3)
+        self.assertEqual([r["ticker"] for r in d["non_otc_same_base"]], ["USDJPY"])
+        self.assertIsNone(d["historical_id_entry"])          # id 85 absent
+
+    def test_closed_pair_diagnostics_show_flags_and_schedule(self):
+        d = m.describe_otc_catalogue(self.CAT, "EURJPY_OTC")
+        self.assertEqual(len(d["target_entries"]), 1)
+        self.assertIs(d["target_entries"][0]["is_open"], False)
+        self.assertIn("[[1, 2]", d["target_entries"][0]["schedule_preview"])
+        self.assertEqual(d["historical_id_entry"]["ticker"], "EURJPY-OTC")
+
+    def test_poll_logs_diagnostics_on_missing_pair(self):
+        broker = FakeBroker(catalogue=self.CAT)
+        tmp = tempfile.mkdtemp()
+        clock = Clock(T0 + 65)
+        with self.assertLogs("iq_otc_trend_rider", level="INFO") as cm:
+            code = asyncio.run(m.run_poll(poll_args(tmp, 1, pair="USDJPY_OTC"),
+                                          client_factory=lambda: m.ReadOnlyIQ(broker),
+                                          clock=clock, sleeper=clock.sleep))
+        out = "\n".join(cm.output)
+        summary = json.loads((Path(tmp) / "poll_summary.json").read_text())
+        self.assertEqual(code, 1)
+        self.assertIn("CATALOGUE_DIAGNOSTICS", out)
+        self.assertEqual(summary["aborted"], "CATALOGUE_FAIL")
+        self.assertEqual(summary["catalogue_diagnostics"]["otc_like_count"], 3)
+        self.assertEqual(broker.fetches, 0)
+        self.assertEqual(summary["signals"], 0)
+
+    def test_live_observed_failures_still_fail_closed(self):
+        # 2026-12-19 live runs: USDJPY_OTC absent, EURJPY_OTC (id 79) reported closed
+        with self.assertRaisesRegex(ValueError, "not found"):
+            m.resolve_otc_instrument(self.CAT, "USDJPY_OTC")
+        with self.assertRaisesRegex(ValueError, r"\(id 79\) is reported closed"):
+            m.resolve_otc_instrument(self.CAT, "EURJPY_OTC")
+
+
+# ---------------------------------------------------------------- scan mode
+SCAN_CAT = {
+    76: {"ticker": "EURUSD-OTC", "is_open": True},
+    81: {"ticker": "GBPUSD-OTC", "is_open": True},
+    85: {"ticker": "USDJPY-OTC", "is_open": True},
+    79: {"ticker": "EURJPY-OTC", "is_open": False},
+    9999: {"ticker": "BTCUSD-OTC", "is_open": True},
+    123: {"ticker": "AMAZON-OTC", "is_open": True},
+    1: {"ticker": "EURUSD", "is_open": True},
+    2111: {"name": "front.AUDUSD-OTC", "is_open": True, "suspended": True},
+}
+
+
+class FakeMultiBroker:
+    """Read-only stand-in with one candle handler per active id."""
+    def __init__(self, catalogue, handlers):
+        self.catalogue_data = catalogue
+        self.handlers = handlers
+        self.fetched = []
+        self.starts = self.closes = 0
+        self.order_calls = 0
+
+    async def start(self): self.starts += 1
+    async def close(self): self.closes += 1
+    async def get_actives(self, kind): return self.catalogue_data
+
+    async def fetch_candles(self, active_id, duration, total):
+        self.fetched.append(active_id)
+        handler = self.handlers[active_id]          # KeyError = fetched a pair that must not be fetched
+        out = handler()
+        if isinstance(out, BaseException):
+            raise out
+        return out
+
+    def buy_blitz(self, *a, **k):
+        self.order_calls += 1
+        raise AssertionError("ORDER PATH REACHED")
+
+
+def scan_args(tmp, cycles=2, **kw):
+    d = dict(catalogue="turbo", cycles=cycles, limit=150, poll_offset=5.0, max_runtime=1800.0,
+             output_dir=Path(tmp))
+    d.update(kw)
+    return SimpleNamespace(**d)
+
+
+class ScanTests(unittest.TestCase):
+    def fresh(self, clock, seed=3, drift=0.00004):
+        last_open = (int(clock.t) // 60 - 1) * 60
+        return gen_rows(seed, drift, n=136, start=last_open - 135 * 60)
+
+    def run_scan(self, broker, clock, cycles=2, sleeper=None, **kw):
+        tmp = tempfile.mkdtemp()
+        with self.assertLogs("iq_otc_trend_rider", level="INFO") as cm:
+            code = asyncio.run(m.run_scan(scan_args(tmp, cycles, **kw), client_factory=lambda: m.ReadOnlyIQ(broker),
+                                          clock=clock, sleeper=sleeper or clock.sleep))
+        summary = json.loads((Path(tmp) / "scan_summary.json").read_text())
+        return code, summary, "\n".join(cm.output), Path(tmp)
+
+    def test_discover_only_open_otc_forex(self):
+        pairs, skipped = m.discover_otc_forex(SCAN_CAT)
+        self.assertEqual([p["pair"] for p in pairs], ["EURUSD_OTC", "GBPUSD_OTC", "USDJPY_OTC"])
+        self.assertEqual([p["active_id"] for p in pairs], [76, 81, 85])
+        self.assertEqual(skipped, {"EURJPY_OTC": "closed/suspended", "AUDUSD_OTC": "closed/suspended"})
+
+    def test_discover_rejects_ambiguity_and_non_forex(self):
+        cat = {"actives": [{"name": "EURUSD-OTC", "id": 76}, {"name": "EURUSD-OTC", "id": 99},
+                           {"name": "XAUUSD-OTC", "id": 5}, {"name": "USDUSD-OTC", "id": 6}]}
+        pairs, skipped = m.discover_otc_forex(cat)
+        self.assertEqual(pairs, [])
+        self.assertEqual(skipped, {"EURUSD_OTC": "ambiguous catalogue entry"})
+
+    def test_scan_isolates_failures_and_signals_only_from_valid_pairs(self):
+        clock = Clock(T0 + 135 * 60 + 65 + 60 * 10)
+        bad = lambda: [dict(r, high=r["low"] - 0.01) for r in self.fresh(clock)]
+        broker = FakeMultiBroker(SCAN_CAT, {76: lambda: self.fresh(clock), 81: lambda: self.fresh(clock),
+                                            85: bad})
+        code, summary, logs, tmp = self.run_scan(broker, clock, cycles=1)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(set(broker.fetched)), [76, 81, 85])     # BTC/stock/closed/regular never fetched
+        self.assertEqual(summary["signals"], 2)
+        self.assertEqual(summary["per_pair"]["USDJPY_OTC"]["failures"], {"MALFORMED": 1})
+        self.assertEqual(summary["per_pair"]["EURUSD_OTC"]["signals"], 1)
+        self.assertEqual(summary["order_count"], 0)
+        self.assertEqual(broker.order_calls, 0)
+        self.assertIn("SCAN_PAIRS open=3 skipped=2", logs)
+        self.assertIn("NO_ORDER_PLACED", logs)
+        with (tmp / "trend_rider_dry_signals.csv").open() as fh:
+            import csv
+            self.assertEqual({r["pair"] for r in csv.DictReader(fh)}, {"EURUSD_OTC", "GBPUSD_OTC"})
+        self.assertEqual(broker.closes, 1)
+
+    def test_transport_error_on_one_pair_does_not_stop_others(self):
+        clock = Clock(T0 + 135 * 60 + 65 + 600)
+        broker = FakeMultiBroker(SCAN_CAT, {76: lambda: ConnectionResetError("ws"), 81: lambda: self.fresh(clock),
+                                            85: lambda: self.fresh(clock)})
+        code, summary, _, _ = self.run_scan(broker, clock, cycles=1)
+        self.assertEqual(code, 0)
+        self.assertEqual(summary["per_pair"]["EURUSD_OTC"]["failures"], {"TRANSPORT_FAIL": 1})
+        self.assertEqual(summary["signals"], 2)
+
+    def test_duplicate_suppressed_per_pair_across_cycles(self):
+        clock = Clock(T0 + 135 * 60 + 65 + 600)
+        frozen = self.fresh(clock)                       # same candles both cycles; clock advance keeps them fresh
+        for r in frozen:
+            pass
+        broker = FakeMultiBroker(SCAN_CAT, {76: lambda: frozen, 81: lambda: frozen, 85: lambda: frozen})
+        async def tiny_sleep(_): clock.t += 10          # stay inside the 90 s freshness window
+        code, summary, _, _ = self.run_scan(broker, clock, cycles=2, sleeper=tiny_sleep)
+        self.assertEqual(summary["per_pair"]["EURUSD_OTC"]["signals"], 1)
+        self.assertEqual(summary["per_pair"]["EURUSD_OTC"]["duplicates"], 1)
+
+    def test_pair_that_closes_is_dropped_on_refresh(self):
+        clock = Clock(T0 + 135 * 60 + 65 + 600)
+        cat = {k: dict(v) for k, v in SCAN_CAT.items()}
+        broker = FakeMultiBroker(cat, {76: lambda: self.fresh(clock), 81: lambda: self.fresh(clock),
+                                       85: lambda: self.fresh(clock)})
+        async def sleeper(_):
+            cat[81]["is_open"] = False
+            clock.t += 60
+        old = m.SCAN_CATALOGUE_REFRESH_EVERY
+        m.SCAN_CATALOGUE_REFRESH_EVERY = 1
+        try:
+            code, summary, _, _ = self.run_scan(broker, clock, cycles=2, sleeper=sleeper)
+        finally:
+            m.SCAN_CATALOGUE_REFRESH_EVERY = old
+        self.assertEqual(broker.fetched.count(81), 1)
+        self.assertEqual(broker.fetched.count(76), 2)
+        self.assertEqual(summary["skipped_pairs"]["GBPUSD_OTC"], "closed/suspended")
+
+    def test_no_open_pairs_aborts(self):
+        clock = Clock(T0 + 1000)
+        broker = FakeMultiBroker({79: {"ticker": "EURJPY-OTC", "is_open": False}}, {})
+        code, summary, logs, _ = self.run_scan(broker, clock, cycles=1)
+        self.assertEqual((code, summary["aborted"]), (1, "CATALOGUE_FAIL"))
+        self.assertEqual(broker.fetched, [])
+
+    def test_all_pairs_failing_exits_nonzero_and_reconnects(self):
+        clock = Clock(T0 + 1000)
+        brokers = []
+        def factory():
+            b = FakeMultiBroker(SCAN_CAT, {76: lambda: [], 81: lambda: [], 85: lambda: []})
+            brokers.append(b)
+            return b
+        tmp = tempfile.mkdtemp()
+        with self.assertLogs("iq_otc_trend_rider", level="INFO") as cm:
+            code = asyncio.run(m.run_scan(scan_args(tmp, 3), client_factory=lambda: m.ReadOnlyIQ(factory()),
+                                          clock=clock, sleeper=clock.sleep))
+        summary = json.loads((Path(tmp) / "scan_summary.json").read_text())
+        self.assertEqual(code, 1)
+        self.assertEqual(summary["cycles_ok"], 0)
+        self.assertEqual(summary["signals"], 0)
+        self.assertGreaterEqual(summary["reconnects"], 1)
+        self.assertIn("SCAN_CYCLE_FAILED", "\n".join(cm.output))
+
+    def test_cycle_budget_stops_fetching_more_pairs(self):
+        clock = Clock(T0 + 1000)
+        broker = FakeMultiBroker(SCAN_CAT, {})
+        old = m.SCAN_CYCLE_BUDGET_SECONDS
+        m.SCAN_CYCLE_BUDGET_SECONDS = -1.0
+        try:
+            code, summary, logs, _ = self.run_scan(broker, clock, cycles=1)
+        finally:
+            m.SCAN_CYCLE_BUDGET_SECONDS = old
+        self.assertIn("CYCLE_BUDGET_EXCEEDED", logs)
+        self.assertEqual(broker.fetched, [])
+        self.assertEqual(code, 1)
+
+    def test_auth_failure_in_scan(self):
+        class Bad(FakeMultiBroker):
+            async def start(self): raise PermissionError("nope hunter2")
+        clock = Clock(T0 + 1000)
+        code, summary, logs, _ = self.run_scan(Bad(SCAN_CAT, {}), clock, cycles=1)
+        self.assertEqual((code, summary["aborted"]), (1, "AUTH_OR_CONNECT_FAIL"))
+
+    def test_scan_cli_requires_credentials(self):
+        import os
+        for k in ("IQ_EMAIL", "IQ_PASS"):
+            os.environ.pop(k, None)
+        self.assertEqual(m.main(["--mode", "scan", "--cycles", "1", "--output-dir", tempfile.mkdtemp()]), 2)
+
+
 # ---------------------------------------------------------------- safety
 FORBIDDEN = re.compile(r"(^|_)(buy|sell|place_order|open_position|execute_order|recovery|martingale|"
                        r"stake_escalat\w*|buy_blitz|buy_digital)($|_)", re.I)
