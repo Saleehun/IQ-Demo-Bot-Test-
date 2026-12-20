@@ -46,12 +46,20 @@ PAYOUT = 0.84
 STAKE = 1.00                      # fixed reference stake, simulation only
 BREAK_EVEN_WIN_RATE = 1.0 / (1.0 + PAYOUT)   # ~0.5435
 TIMEFRAME_SECONDS = 60            # M1
-EXPIRY_SECONDS = 120              # 2 minutes
+EXPIRY_SECONDS = 60               # 1 minute (user's final rules; the first brief said 2 minutes)
 EXPIRY_CANDLES = EXPIRY_SECONDS // TIMEFRAME_SECONDS
 ADX_MIN = 20.0
 CALL_RSI = (50.0, 70.0)
 PUT_RSI = (30.0, 50.0)
 ADX_RISE_MIN = 2                  # rising in >= 2 of the last 3 comparisons
+REQUIRE_ADX_RISING = True         # from the original brief; absent from the user's later list (see report)
+ADX_PREFERRED = 25.0              # recorded on each signal; NOT a filter
+EMA_SLOPE_LOOKBACK = 3            # "both EMAs pointing" = value now vs value 3 candles ago
+RSI_DEAD_ZONE = 2.0               # "no trade: RSI around 50" = |RSI - 50| < 2
+PULLBACK_ATR_MULT = 0.5           # pullback: candle reaches within 0.5 x ATR14 of EMA20 ...
+CHOP_LOOKBACK = 10                # "candles crossing EMA20 repeatedly": closes changing side
+CHOP_MAX_CROSSES = 2              # of EMA20 within the last 10 candles; more than 2 = choppy
+SETTLE_HORIZONS = (1, 2, 3)       # forward ledger also scores 1, 2 and 3 minute expiries
 
 # Rejection candle = HAMMER shape (user definition: "small body, long wick").
 # CALL: hammer (long LOWER wick). PUT: inverted hammer / shooting star (long UPPER wick).
@@ -61,7 +69,7 @@ REJ_MAX_BODY_FRAC = 1.0 / 3.0        # body <= 1/3 of the candle range ("small b
 REJ_WICK_BODY_MULT = 2.0             # long wick >= 2 x body
 REJ_MIN_WICK_RANGE_FRAC = 0.60       # long wick >= 60% of the candle range
 REJ_MAX_OPPOSITE_WICK_FRAC = 0.20    # opposite wick <= 20% of range ("little or no")
-REJ_REQUIRE_CLOSE_DIRECTION = False  # True would also demand close>open (CALL) / close<open (PUT)
+REJ_REQUIRE_CLOSE_DIRECTION = True   # green candle for CALL, red candle for PUT (user's rules)
 
 # Data-quality constants
 MIN_CONTIGUOUS_CANDLES = 100      # warm-up: EMA50 + ADX14 need convergence room
@@ -87,6 +95,7 @@ HISTORICAL_OTC_IDS = {
 FOREX_CURRENCIES = frozenset({
     "USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD", "SEK", "NOK", "DKK", "SGD", "HKD",
     "ZAR", "TRY", "MXN", "PLN", "CZK", "HUF", "CNH", "ILS", "THB"})
+MAX_CYCLES = 330                    # ~5.5 h; GitHub-hosted jobs stop at 6 h
 SCAN_CATALOGUE_REFRESH_EVERY = 5    # re-read the catalogue every N cycles (pairs open/close)
 SCAN_CYCLE_BUDGET_SECONDS = 50.0    # stop fetching more pairs this cycle after this long
 NAN = float("nan")
@@ -164,6 +173,10 @@ class Snapshot:
     adx_hist: tuple              # last 4 ADX values, oldest first
     plus_di: float
     minus_di: float
+    ema20_prev: float = NAN       # EMA20 EMA_SLOPE_LOOKBACK candles ago
+    ema50_prev: float = NAN
+    atr14: float = NAN
+    chop_crosses: int = 0         # closes changing side of EMA20 in the last CHOP_LOOKBACK candles
 
 
 @dataclass(frozen=True)
@@ -189,6 +202,9 @@ class Signal:
     sim_expiry_utc: str
     stake_usd: float
     payout_rate: float
+    price_at_signal: Optional[float] = None   # latest price of the forming candle when the signal was seen
+    signal_delay_s: Optional[float] = None    # seconds after the signal candle closed
+    adx_above_preferred_25: bool = False
     note: str = "DRY_SIGNAL_ONLY_NO_ORDER"
 
 
@@ -681,13 +697,42 @@ def adx_di(high: list, low: list, close: list, period: int = 14) -> tuple:
     return pdi, mdi, adx
 
 
+def atr(high: list, low: list, close: list, period: int = 14) -> list:
+    """Wilder ATR. First value at index `period`."""
+    n = len(close)
+    out = [NAN] * n
+    if n <= period:
+        return out
+    tr = [0.0] * n
+    for i in range(1, n):
+        tr[i] = max(high[i] - low[i], abs(high[i] - close[i - 1]), abs(low[i] - close[i - 1]))
+    prev = sum(tr[1:period + 1]) / period
+    out[period] = prev
+    for i in range(period + 1, n):
+        prev = (prev * (period - 1) + tr[i]) / period
+        out[i] = prev
+    return out
+
+
+def ema20_crosses(candles: list, ema20: list, i: int, lookback: int = CHOP_LOOKBACK) -> int:
+    """How many times the close switched side of EMA20 within the last `lookback` candles."""
+    sides = []
+    for k in range(i - lookback + 1, i + 1):
+        if k < 0 or math.isnan(ema20[k]):
+            continue
+        diff = candles[k].close - ema20[k]
+        if diff != 0:
+            sides.append(1 if diff > 0 else -1)
+    return sum(1 for a, b in zip(sides, sides[1:]) if a != b)
+
+
 def compute_indicators(candles: list) -> dict:
     close = [c.close for c in candles]
     high = [c.high for c in candles]
     low = [c.low for c in candles]
     pdi, mdi, adx = adx_di(high, low, close, 14)
     return {"ema20": ema(close, 20), "ema50": ema(close, 50), "rsi14": rsi(close, 14),
-            "plus_di": pdi, "minus_di": mdi, "adx14": adx}
+            "plus_di": pdi, "minus_di": mdi, "adx14": adx, "atr14": atr(high, low, close, 14)}
 
 
 # --------------------------------------------------------------------------
@@ -724,24 +769,39 @@ def rejection_candle(row: Any, direction: str) -> bool:
 
 def decide(s: Snapshot) -> Decision:
     """Apply every mandatory condition; report the first one that fails."""
-    needed = [s.ema20, s.ema50, s.rsi14, s.plus_di, s.minus_di, *s.adx_hist]
+    needed = [s.ema20, s.ema50, s.ema20_prev, s.ema50_prev, s.rsi14, s.plus_di, s.minus_di, s.atr14,
+              *s.adx_hist]
     if len(s.adx_hist) != 4 or any(math.isnan(v) for v in needed):
         return Decision(None, "INSUFFICIENT_HISTORY")
     if s.ema20 == s.ema50:
         return Decision(None, "NO_TREND")
-    direction = "CALL" if s.ema20 > s.ema50 else "PUT"
-    adx_now = s.adx_hist[-1]
-    if adx_now < ADX_MIN:
+    up = s.ema20 > s.ema50
+    direction = "CALL" if up else "PUT"
+    slopes_ok = (s.ema20 > s.ema20_prev and s.ema50 > s.ema50_prev) if up else \
+        (s.ema20 < s.ema20_prev and s.ema50 < s.ema50_prev)
+    if not slopes_ok:
+        return Decision(None, "EMA_NOT_POINTING")
+    if s.adx_hist[-1] < ADX_MIN:
         return Decision(None, "ADX_BELOW_20")
-    rises = sum(1 for a, b in zip(s.adx_hist, s.adx_hist[1:]) if b > a)
-    if rises < ADX_RISE_MIN:
-        return Decision(None, "ADX_NOT_RISING")
-    lo, hi = CALL_RSI if direction == "CALL" else PUT_RSI
+    if REQUIRE_ADX_RISING:
+        rises = sum(1 for a, b in zip(s.adx_hist, s.adx_hist[1:]) if b > a)
+        if rises < ADX_RISE_MIN:
+            return Decision(None, "ADX_NOT_RISING")
+    if abs(s.rsi14 - 50.0) < RSI_DEAD_ZONE:
+        return Decision(None, "RSI_NEAR_50")
+    lo, hi = CALL_RSI if up else PUT_RSI
     if not lo <= s.rsi14 <= hi:
         return Decision(None, "RSI_OUT_OF_RANGE")
-    di_ok = s.plus_di > s.minus_di if direction == "CALL" else s.minus_di > s.plus_di
+    di_ok = s.plus_di > s.minus_di if up else s.minus_di > s.plus_di
     if not di_ok:
         return Decision(None, "DI_DISAGREES")
+    if s.chop_crosses > CHOP_MAX_CROSSES:
+        return Decision(None, "CHOPPY_EMA20")
+    reach = PULLBACK_ATR_MULT * s.atr14
+    pulled_back = (s.low <= s.ema20 + reach and s.close >= s.ema20) if up else \
+        (s.high >= s.ema20 - reach and s.close <= s.ema20)
+    if not pulled_back:
+        return Decision(None, "NO_PULLBACK")
     candle = {"open": s.open, "high": s.high, "low": s.low, "close": s.close}
     if not rejection_candle(candle, direction):
         return Decision(None, "NO_REJECTION_CANDLE")
@@ -751,19 +811,26 @@ def decide(s: Snapshot) -> Decision:
 def snapshot_at(candles: list, ind: dict, i: int) -> Snapshot:
     c = candles[i]
     hist = tuple(ind["adx14"][i - 3:i + 1]) if i >= 3 else tuple([NAN] * 4)
+    k = i - EMA_SLOPE_LOOKBACK
+    e20p = ind["ema20"][k] if k >= 0 else NAN
+    e50p = ind["ema50"][k] if k >= 0 else NAN
     return Snapshot(c.ts, c.open, c.high, c.low, c.close,
                     ind["ema20"][i], ind["ema50"][i], ind["rsi14"][i],
-                    hist, ind["plus_di"][i], ind["minus_di"][i])
+                    hist, ind["plus_di"][i], ind["minus_di"][i],
+                    e20p, e50p, ind["atr14"][i], ema20_crosses(candles, ind["ema20"], i))
 
 
-def make_signal(pair: str, candle: Candle, s: Snapshot, direction: str) -> Signal:
+def make_signal(pair: str, candle: Candle, s: Snapshot, direction: str,
+                price_at_signal: Optional[float] = None, delay_s: Optional[float] = None) -> Signal:
     close_ts = candle.ts + TIMEFRAME_SECONDS
     return Signal(
         pair=pair, candle_open_utc=iso_utc(candle.ts), candle_close_utc=iso_utc(close_ts),
         direction=direction, close_price=candle.close, ema20=s.ema20, ema50=s.ema50,
         rsi14=s.rsi14, adx14=s.adx_hist[-1], plus_di=s.plus_di, minus_di=s.minus_di,
         sim_entry_utc=iso_utc(close_ts), sim_expiry_utc=iso_utc(close_ts + EXPIRY_SECONDS),
-        stake_usd=STAKE, payout_rate=PAYOUT)
+        stake_usd=STAKE, payout_rate=PAYOUT, price_at_signal=price_at_signal,
+        signal_delay_s=None if delay_s is None else round(delay_s, 1),
+        adx_above_preferred_25=s.adx_hist[-1] > ADX_PREFERRED)
 
 
 # --------------------------------------------------------------------------
@@ -814,24 +881,36 @@ def process_cycle(raw: Any, now: float, pair: str, state: PairState,
         return CycleResult("ACTIVE_SIGNAL_BLOCK", "SIGNAL_STILL_ACTIVE", None, info)
     state.emitted.add(key)
     state.active_until = last.ts + TIMEFRAME_SECONDS + EXPIRY_SECONDS
-    return CycleResult("SIGNAL", "SIGNAL", make_signal(pair, last, snap, decision.direction), info)
+    nxt = next((c for c in candles if c.ts == last.ts + TIMEFRAME_SECONDS), None)
+    price_now = nxt.close if nxt is not None else None
+    sig = make_signal(pair, last, snap, decision.direction, price_now,
+                      now - (last.ts + TIMEFRAME_SECONDS))
+    return CycleResult("SIGNAL", "SIGNAL", sig, info)
 
 
 # --------------------------------------------------------------------------
 # Offline simulation (proxy settlement - NOT broker settlement)
 # --------------------------------------------------------------------------
-def settle_proxy(signal_candle_ts: int, direction: str, future: list) -> dict:
-    if len(future) < EXPIRY_CANDLES:
-        raise DataError("Insufficient future candles for two-candle proxy expiry")
-    if future[0].ts != signal_candle_ts + TIMEFRAME_SECONDS or future[1].ts != future[0].ts + TIMEFRAME_SECONDS:
-        raise DataError("Future candles are not contiguous with the signal candle")
-    entry = future[0].open
-    exit_price = future[EXPIRY_CANDLES - 1].close
+def _outcome(direction: str, entry: float, exit_price: float) -> str:
     if exit_price == entry:
-        outcome, pnl = "TIE", 0.0
-    else:
-        won = exit_price > entry if direction == "CALL" else exit_price < entry
-        outcome, pnl = ("WIN", STAKE * PAYOUT) if won else ("LOSS", -STAKE)
+        return "TIE"
+    won = exit_price > entry if direction == "CALL" else exit_price < entry
+    return "WIN" if won else "LOSS"
+
+
+def settle_proxy(signal_candle_ts: int, direction: str, future: list, horizon: Optional[int] = None) -> dict:
+    """Candle-proxy result: entry = open of the candle after the signal candle,
+    exit = close of the candle `horizon` candles later (default: the configured expiry)."""
+    n = horizon or EXPIRY_CANDLES
+    if len(future) < n:
+        raise DataError(f"Insufficient future candles for {n}-candle proxy expiry")
+    for k in range(n):
+        if future[k].ts != signal_candle_ts + TIMEFRAME_SECONDS * (k + 1):
+            raise DataError("Future candles are not contiguous with the signal candle")
+    entry = future[0].open
+    exit_price = future[n - 1].close
+    outcome = _outcome(direction, entry, exit_price)
+    pnl = 0.0 if outcome == "TIE" else (STAKE * PAYOUT if outcome == "WIN" else -STAKE)
     return {"signal_candle_open_utc": iso_utc(signal_candle_ts), "direction": direction,
             "entry_proxy_open": entry, "expiry_proxy_close": exit_price,
             "stake_usd": STAKE, "payout_rate": PAYOUT, "outcome_proxy": outcome,
@@ -1229,17 +1308,53 @@ async def run_poll(args: Any, client_factory: Optional[Callable[[], Any]] = None
 # --------------------------------------------------------------------------
 # Multi-pair scan (read-only, DRY signals only)
 # --------------------------------------------------------------------------
-FORWARD_LEDGER_FIELDS = ["pair", "signal_candle_open_utc", "direction", "entry_proxy_open",
-                         "expiry_proxy_close", "stake_usd", "payout_rate", "outcome_proxy",
-                         "net_pnl_proxy_usd", "settlement_type"]
+FORWARD_LEDGER_FIELDS = (
+    ["pair", "signal_candle_open_utc", "direction", "entry_proxy_open", "entry_price_at_signal",
+     "signal_delay_s", "stake_usd", "payout_rate", "outcome_proxy", "net_pnl_proxy_usd", "settlement_type"]
+    + [f"exit_close_{h}m" for h in SETTLE_HORIZONS]
+    + [f"outcome_proxy_{h}m" for h in SETTLE_HORIZONS]
+    + [f"outcome_at_signal_price_{h}m" for h in SETTLE_HORIZONS])
 UNSETTLED_AFTER_SECONDS = 600
 
 
-def _settle_pending(pending: list, ledger: list, pair: str, raw: Any, now: float) -> None:
-    """Score DRY signals of `pair` once both settlement candles are closed in the fresh data.
+def forward_record(pair: str, signal_ts: int, direction: str, future: list,
+                   price_at_signal: Optional[float], delay_s: Optional[float]) -> dict:
+    """One ledger row: primary expiry plus every horizon in SETTLE_HORIZONS, scored from the
+    next candle's open (proxy) and from the price seen when the signal was detected."""
+    primary = settle_proxy(signal_ts, direction, future)
+    rec = {"pair": pair, "signal_candle_open_utc": primary["signal_candle_open_utc"],
+           "direction": direction, "entry_proxy_open": primary["entry_proxy_open"],
+           "entry_price_at_signal": price_at_signal, "signal_delay_s": delay_s,
+           "stake_usd": STAKE, "payout_rate": PAYOUT, "outcome_proxy": primary["outcome_proxy"],
+           "net_pnl_proxy_usd": primary["net_pnl_proxy_usd"],
+           "settlement_type": primary["settlement_type"]}
+    for h in SETTLE_HORIZONS:
+        r = settle_proxy(signal_ts, direction, future, h)
+        rec[f"exit_close_{h}m"] = r["expiry_proxy_close"]
+        rec[f"outcome_proxy_{h}m"] = r["outcome_proxy"]
+        rec[f"outcome_at_signal_price_{h}m"] = (
+            _outcome(direction, price_at_signal, r["expiry_proxy_close"]) if price_at_signal is not None else "")
+    return rec
 
-    Entry proxy = open of the candle after the signal candle; exit proxy = close of the one
-    after that (the two-minute expiry). Read-only bookkeeping: nothing is sent anywhere.
+
+def horizon_summary(ledger: list) -> dict:
+    """Wins/losses per expiry horizon, scored two ways (next-open proxy vs price at signal time)."""
+    out: dict = {}
+    for h in SETTLE_HORIZONS:
+        for label, key in (("next_open", f"outcome_proxy_{h}m"), ("signal_price", f"outcome_at_signal_price_{h}m")):
+            vals = [r[key] for r in ledger if r.get(key)]
+            wins, losses = vals.count("WIN"), vals.count("LOSS")
+            lo, hi = wilson_interval(wins, wins + losses)
+            out[f"{h}m_{label}"] = {"n": len(vals), "wins": wins, "losses": losses, "ties": vals.count("TIE"),
+                                    "win_rate_ex_ties": (wins / (wins + losses)) if wins + losses else None,
+                                    "wilson95": [round(lo, 3), round(hi, 3)]}
+    return out
+
+
+def _settle_pending(pending: list, ledger: list, pair: str, raw: Any, now: float) -> None:
+    """Score DRY signals of `pair` once all settlement candles are closed in the fresh data.
+
+    Read-only bookkeeping: nothing is sent anywhere.
     """
     mine = [q for q in pending if q["pair"] == pair]
     if not mine:
@@ -1248,20 +1363,20 @@ def _settle_pending(pending: list, ledger: list, pair: str, raw: Any, now: float
         by_ts = {c.ts: c for c in closed_candles(normalize_candles(raw), now)}
     except DataError:
         return
+    need = max(max(SETTLE_HORIZONS), EXPIRY_CANDLES)
     for q in mine:
-        c1, c2 = by_ts.get(q["ts"] + TIMEFRAME_SECONDS), by_ts.get(q["ts"] + 2 * TIMEFRAME_SECONDS)
-        if c1 is not None and c2 is not None:
+        future = [by_ts.get(q["ts"] + TIMEFRAME_SECONDS * (k + 1)) for k in range(need)]
+        if all(c is not None for c in future):
             try:
-                rec = settle_proxy(q["ts"], q["direction"], [c1, c2])
+                rec = forward_record(pair, q["ts"], q["direction"], future, q.get("price"), q.get("delay"))
             except DataError:
                 pending.remove(q)
                 continue
-            rec["pair"] = pair
-            ledger.append({k: rec[k] for k in FORWARD_LEDGER_FIELDS})
+            ledger.append(rec)
             pending.remove(q)
             LOG.info("DRY_SETTLED pair=%s direction=%s outcome_proxy=%s signal_candle=%s", pair,
                      q["direction"], rec["outcome_proxy"], rec["signal_candle_open_utc"])
-        elif now - (q["ts"] + 3 * TIMEFRAME_SECONDS) > UNSETTLED_AFTER_SECONDS:
+        elif now - (q["ts"] + (need + 1) * TIMEFRAME_SECONDS) > UNSETTLED_AFTER_SECONDS:
             pending.remove(q)
             LOG.warning("DRY_UNSETTLED pair=%s signal_candle=%s settlement candles never appeared",
                         pair, iso_utc(q["ts"]))
@@ -1394,7 +1509,8 @@ async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None
                     summary["signals"] += 1
                     sig = result.signal
                     pending.append({"pair": pair, "ts": int(epoch_seconds(sig.candle_open_utc)),
-                                    "direction": sig.direction})
+                                    "direction": sig.direction, "price": sig.price_at_signal,
+                                    "delay": sig.signal_delay_s})
                     LOG.info("DRY_SIGNAL pair=%s direction=%s candle=%s NO_ORDER_PLACED",
                              sig.pair, sig.direction, sig.candle_open_utc)
                     signal_rows.append(asdict(sig))
@@ -1439,6 +1555,7 @@ async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None
         await disconnect()
         if signal_rows:
             write_csv(out_dir / "trend_rider_dry_signals.csv", signal_rows)
+        summary["forward_test_by_horizon"] = horizon_summary(ledger)
         summary["forward_test"] = dict(summarize_records(ledger), unsettled_pending=len(pending),
                                        note="Candle-proxy outcomes of DRY signals; not broker settlement; "
                                             "small samples prove nothing about profitability.")
@@ -1466,15 +1583,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=150)
     p.add_argument("--poll-offset", type=float, default=5.0,
                    help="seconds after each minute boundary at which to poll")
-    p.add_argument("--max-runtime", type=float, default=1800.0)
+    p.add_argument("--max-runtime", type=float, default=None,
+                   help="seconds before a safe stop; default = cycles x 60 + 900")
     return p
 
 
 def main(argv: Optional[list] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if not 1 <= args.cycles <= 30:
-        parser.error("--cycles must be 1..30")
+    if not 1 <= args.cycles <= MAX_CYCLES:
+        parser.error(f"--cycles must be 1..{MAX_CYCLES}")
+    if args.max_runtime is None:
+        args.max_runtime = args.cycles * TIMEFRAME_SECONDS + 900.0
+    if args.max_runtime <= 0:
+        parser.error("--max-runtime must be positive")
     if not MIN_CONTIGUOUS_CANDLES <= args.limit <= 1000:
         parser.error(f"--limit must be {MIN_CONTIGUOUS_CANDLES}..1000")
     if not 1 <= args.poll_offset <= 30:
