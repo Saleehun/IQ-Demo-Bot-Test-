@@ -15,6 +15,8 @@ Modes
   offline  run the strategy over a local candle CSV (simulated proxy ledger).
   poll     read-only live candle polling of ONE pair, DRY signals only, no orders.
   scan     read-only live scan of EVERY open OTC forex pair in the catalogue, DRY signals only.
+  history  read-only download of up to 1000 recent M1 candles per open OTC forex pair, then an instant
+           replay of the rules over them (hundreds of evaluations per pair, no waiting).
 
 Standard library only (plus myiq for inspect/poll). Python 3.12.
 """
@@ -978,6 +980,87 @@ def read_candle_csv(path: Path) -> list:
 
 
 # --------------------------------------------------------------------------
+# Replay over recorded candles (many pairs, many hours, no waiting)
+# --------------------------------------------------------------------------
+def replay_pairs(candles_by_pair: dict, min_history: int = MIN_CONTIGUOUS_CANDLES) -> dict:
+    """Run the exact live rules over recorded candles, candle by candle, causally.
+
+    Every candle after warm-up is one evaluation. Signals respect the one-active-signal gate and are
+    scored at every horizon in SETTLE_HORIZONS with the candle-proxy method (no broker prices).
+    """
+    horizon = max(max(SETTLE_HORIZONS), EXPIRY_CANDLES)
+    funnel: dict = {}
+    records: list = []
+    per_pair: dict = {}
+    evaluated = blocked = 0
+    for pair, candles in sorted(candles_by_pair.items()):
+        runs, gaps = split_runs(candles)
+        st = {"candles": len(candles), "gaps": len(gaps), "usable_runs": 0, "evaluated": 0, "signals": 0}
+        for run in runs:
+            if len(run) < min_history + horizon:
+                continue
+            st["usable_runs"] += 1
+            ind = compute_indicators(run)
+            active_until = 0.0
+            for i in range(min_history - 1, len(run) - horizon):
+                decision = decide(snapshot_at(run, ind, i))
+                evaluated += 1
+                st["evaluated"] += 1
+                funnel[decision.reason] = funnel.get(decision.reason, 0) + 1
+                if decision.direction is None:
+                    continue
+                c = run[i]
+                if c.ts + TIMEFRAME_SECONDS < active_until:
+                    blocked += 1
+                    continue
+                active_until = c.ts + TIMEFRAME_SECONDS + EXPIRY_SECONDS
+                records.append(forward_record(pair, c.ts, decision.direction,
+                                              run[i + 1:i + 1 + horizon], None, None))
+                st["signals"] += 1
+        per_pair[pair] = st
+    records.sort(key=lambda r: (r["signal_candle_open_utc"], r["pair"]))
+    half = len(records) // 2
+    return {"pairs": len(per_pair), "evaluations": evaluated, "signals": len(records),
+            "blocked_by_active_signal": blocked,
+            "signals_per_1000_evaluations": round(1000.0 * len(records) / evaluated, 2) if evaluated else None,
+            "rule_funnel_first_failed_rule": dict(sorted(funnel.items(), key=lambda kv: -kv[1])),
+            "primary_expiry_minutes": EXPIRY_CANDLES,
+            "primary": summarize_records(records),
+            "by_horizon": horizon_summary(records),
+            "first_half_by_time": summarize_records(records[:half]),
+            "second_half_by_time": summarize_records(records[half:]),
+            "by_direction": {d: summarize_records([r for r in records if r["direction"] == d])
+                             for d in ("CALL", "PUT")},
+            "per_pair": per_pair,
+            "warning": "Candle-proxy results on recent history; small samples and rule tuning on the same data "
+                       "overstate performance. Judge a rule set only on data it was not tuned on.",
+            "_records": records}
+
+
+CANDLE_CSV_FIELDS = ["pair", "from_time", "open", "high", "low", "close"]
+
+
+def write_candle_csv(path: Path, candles_by_pair: dict) -> None:
+    rows = [{"pair": pair, "from_time": c.ts, "open": c.open, "high": c.high, "low": c.low, "close": c.close}
+            for pair, candles in sorted(candles_by_pair.items()) for c in candles]
+    write_csv(path, rows, CANDLE_CSV_FIELDS)
+
+
+def group_candle_rows(rows: list, default_pair: str) -> tuple:
+    """Group raw CSV rows by their `pair` column (or one default pair). Returns (by_pair, skipped)."""
+    grouped: dict = {}
+    for row in rows:
+        grouped.setdefault((row.get("pair") or default_pair), []).append(row)
+    by_pair, skipped = {}, {}
+    for pair, items in grouped.items():
+        try:
+            by_pair[pair] = normalize_candles(items)
+        except DataError as exc:
+            skipped[pair] = f"{exc.category}: {exc}"
+    return by_pair, skipped
+
+
+# --------------------------------------------------------------------------
 # Broker access: allow-list read-only facade
 # --------------------------------------------------------------------------
 class ReadOnlyIQ:
@@ -1308,6 +1391,93 @@ async def run_poll(args: Any, client_factory: Optional[Callable[[], Any]] = None
 # --------------------------------------------------------------------------
 # Multi-pair scan (read-only, DRY signals only)
 # --------------------------------------------------------------------------
+async def run_history(args: Any, client_factory: Optional[Callable[[], Any]] = None,
+                      clock: Callable[[], float] = time.time) -> int:
+    """Download recent M1 candles for every open OTC forex pair (read-only), save them, and replay the rules."""
+    email, password = os.getenv("IQ_EMAIL"), os.getenv("IQ_PASS")
+    secrets = (email, password)
+    if client_factory is None:
+        if not email or not password:
+            raise RuntimeError("IQ_EMAIL and IQ_PASS secrets are required for history mode")
+        client_factory = default_client_factory(email, password)
+    out_dir: Path = args.output_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary: dict = {"program_version": VERSION, "mode": "history", "order_count": 0,
+                     "requested_candles_per_pair": args.limit, "fetched": {}, "failed": {},
+                     "too_short": {}, "aborted": None}
+    client = None
+    exit_code = 1
+    try:
+        client = client_factory()
+        try:
+            await client.start()
+        except Exception as exc:
+            LOG.error("AUTH_OR_CONNECT_FAIL %s: %s", type(exc).__name__, redact(str(exc), secrets))
+            summary["aborted"] = "AUTH_OR_CONNECT_FAIL"
+            return 1
+        LOG.info("CONNECTED websocket/auth ok (credentials not logged)")
+        try:
+            pairs, skipped = discover_otc_forex(await client.catalogue(args.catalogue))
+            if not pairs:
+                raise CatalogueError("No open OTC forex pairs found in the catalogue")
+        except Exception as exc:  # noqa: BLE001
+            LOG.error("CATALOGUE_FAIL detail=%s: %s", type(exc).__name__, redact(str(exc), secrets))
+            summary["aborted"] = "CATALOGUE_FAIL"
+            return 1
+        summary["skipped_pairs"] = skipped
+        LOG.info("HISTORY_PAIRS open=%d skipped=%d", len(pairs), len(skipped))
+        started = clock()
+        by_pair: dict = {}
+        for item in pairs:
+            pair = item["pair"]
+            if clock() - started > args.max_runtime:
+                LOG.error("WORKFLOW_RUNTIME_LIMIT reached; stopping history download safely")
+                summary["aborted"] = "RUNTIME_LIMIT"
+                break
+            try:
+                t0 = clock()
+                raw = await client.fetch_candles(item["active_id"], args.limit)
+                now = clock()
+                candles = closed_candles(normalize_candles(raw), now)
+            except DataError as exc:
+                summary["failed"][pair] = f"{exc.category}: {exc}"
+                LOG.error("%s pair=%s detail=%s", exc.category, pair, redact(str(exc), secrets))
+                continue
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                summary["failed"][pair] = f"TRANSPORT_FAIL: {type(exc).__name__}"
+                LOG.error("TRANSPORT_FAIL pair=%s detail=%s: %s", pair, type(exc).__name__,
+                          redact(str(exc), secrets))
+                continue
+            by_pair[pair] = candles
+            summary["fetched"][pair] = {"candles": len(candles), "first_utc": iso_utc(candles[0].ts),
+                                        "last_utc": iso_utc(candles[-1].ts), "seconds": round(now - t0, 2)}
+            LOG.info("HISTORY pair=%s candles=%d first=%s last=%s", pair, len(candles),
+                     iso_utc(candles[0].ts), iso_utc(candles[-1].ts))
+        if not by_pair:
+            summary["aborted"] = summary["aborted"] or "NO_DATA"
+            return 1
+        write_candle_csv(out_dir / "candles_history.csv", by_pair)
+        result = replay_pairs(by_pair)
+        records = result.pop("_records")
+        write_csv(out_dir / "history_ledger.csv", records, FORWARD_LEDGER_FIELDS)
+        summary["replay"] = result
+        LOG.info("REPLAY_SUMMARY %s", json.dumps({k: v for k, v in result.items() if k != "per_pair"}, default=str))
+        exit_code = 0 if summary["aborted"] is None else 1
+        return exit_code
+    finally:
+        if client is not None:
+            try:
+                await client.close()
+                LOG.info("CLIENT_CLOSED")
+            except Exception as exc:
+                LOG.warning("CLIENT_CLOSE_FAIL %s", type(exc).__name__)
+        summary["exit_code"] = exit_code
+        (out_dir / "history_summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+        LOG.info("DRY HISTORY COMPLETE order_count=0")
+
+
 FORWARD_LEDGER_FIELDS = (
     ["pair", "signal_candle_open_utc", "direction", "entry_proxy_open", "entry_price_at_signal",
      "signal_delay_s", "stake_usd", "payout_rate", "outcome_proxy", "net_pnl_proxy_usd", "settlement_type"]
@@ -1573,14 +1743,15 @@ async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None
 # --------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="IQ OTC Trend Rider read-only DRY runner")
-    p.add_argument("--mode", choices=("inspect", "offline", "poll", "scan"), default="offline")
+    p.add_argument("--mode", choices=("inspect", "offline", "poll", "scan", "history"), default="offline")
     p.add_argument("--pair", choices=ALLOWED_PAIRS, default=os.getenv("IQ_OTC_PAIR") or "EURUSD_OTC")
     p.add_argument("--csv", type=Path, default=Path("data/candles.csv"))
     p.add_argument("--output-dir", type=Path, default=Path("logs"))
     p.add_argument("--catalogue", default="turbo",
                    help="instrument type for the catalogue lookup (documented myiq example uses 'turbo')")
     p.add_argument("--cycles", type=int, default=3)
-    p.add_argument("--limit", type=int, default=150)
+    p.add_argument("--limit", type=int, default=None,
+                   help="candles per fetch (history default 1000; poll/scan use at most 150)")
     p.add_argument("--poll-offset", type=float, default=5.0,
                    help="seconds after each minute boundary at which to poll")
     p.add_argument("--max-runtime", type=float, default=None,
@@ -1597,8 +1768,12 @@ def main(argv: Optional[list] = None) -> int:
         args.max_runtime = args.cycles * TIMEFRAME_SECONDS + 900.0
     if args.max_runtime <= 0:
         parser.error("--max-runtime must be positive")
+    if args.limit is None:
+        args.limit = 1000 if args.mode == "history" else 150
     if not MIN_CONTIGUOUS_CANDLES <= args.limit <= 1000:
         parser.error(f"--limit must be {MIN_CONTIGUOUS_CANDLES}..1000")
+    if args.mode in ("poll", "scan") and args.limit > 150:
+        args.limit = 150      # live modes never need more; keeps each pass fast
     if not 1 <= args.poll_offset <= 30:
         parser.error("--poll-offset must be 1..30")
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1618,25 +1793,26 @@ def main(argv: Optional[list] = None) -> int:
         if not args.csv.exists():
             LOG.warning("OFFLINE_SKIPPED: %s not found", args.csv)
             return 0
-        try:
-            candles = normalize_candles(read_candle_csv(args.csv))
-        except DataError as exc:
-            LOG.error("%s %s", exc.category, exc)
+        by_pair, skipped = group_candle_rows(read_candle_csv(args.csv), args.pair)
+        for pair, why in skipped.items():
+            LOG.error("OFFLINE_PAIR_SKIPPED pair=%s %s", pair, why)
+        if not by_pair:
+            LOG.error("MALFORMED no usable candle data in %s", args.csv)
             return 1
-        records = run_backtest(candles, args.pair)
-        write_csv(args.output_dir / "trend_rider_simulated_ledger.csv", records,
-                  None if records else ["signal_candle_open_utc", "direction", "entry_proxy_open",
-                                        "expiry_proxy_close", "stake_usd", "payout_rate",
-                                        "outcome_proxy", "net_pnl_proxy_usd", "settlement_type"])
-        stats = summarize_records(records)
-        (args.output_dir / "offline_summary.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
+        result = replay_pairs(by_pair)
+        records = result.pop("_records")
+        write_csv(args.output_dir / "trend_rider_simulated_ledger.csv", records, FORWARD_LEDGER_FIELDS)
+        result["skipped_pairs"] = skipped
+        (args.output_dir / "offline_summary.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
         LOG.warning("Offline ledger holds candle-proxy outcomes, not broker trades")
-        LOG.info("OFFLINE_SUMMARY %s", json.dumps(stats))
+        LOG.info("OFFLINE_SUMMARY %s", json.dumps({k: v for k, v in result.items() if k != "per_pair"}, default=str))
         return 0
 
     try:
         if args.mode == "scan":
             return asyncio.run(run_scan(args))
+        if args.mode == "history":
+            return asyncio.run(run_history(args))
         return asyncio.run(run_poll(args))
     except RuntimeError as exc:
         LOG.error("CONFIG_FAIL %s", exc)
