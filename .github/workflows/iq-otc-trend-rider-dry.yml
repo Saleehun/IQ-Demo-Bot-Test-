@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "scan = ALL open OTC forex pairs (read-only); poll = one pair; inspect = record myiq API (no login); offline = data/candles.csv"
+        description: "history = download recent candles for ALL pairs and replay the rules (fast); scan = live minute-by-minute; poll = one pair; inspect = record myiq API; offline = replay data/candles.csv"
         required: true
-        default: "scan"
+        default: "history"
         type: choice
-        options: [scan, poll, inspect, offline]
+        options: [history, scan, poll, inspect, offline]
       pair:
         description: "OTC pair (used by poll mode only; scan checks every open OTC forex pair)"
         required: true
@@ -16,9 +16,14 @@ on:
         type: choice
         options: [EURUSD_OTC, GBPUSD_OTC, USDJPY_OTC, AUDUSD_OTC, EURJPY_OTC]
       cycles:
-        description: "Poll cycles, 1-30 (one per minute)"
+        description: "Cycles, 1-330 (one per minute; 330 = about 5.5 hours)"
         required: true
-        default: "5"
+        default: "25"
+        type: string
+      limit:
+        description: "Candles per pair for history mode (100-1000); poll and scan always use 150"
+        required: true
+        default: "1000"
         type: string
       catalogue:
         description: "Instrument type for the catalogue lookup"
@@ -37,7 +42,7 @@ concurrency:
 jobs:
   dry-audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 350
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -67,6 +72,7 @@ jobs:
             --mode "${{ inputs.mode }}" \
             --pair "${{ inputs.pair }}" \
             --cycles "${{ inputs.cycles }}" \
+            --limit "${{ inputs.limit }}" \
             --catalogue "${{ inputs.catalogue }}"
 
       - name: Upload logs and evidence
