@@ -39,6 +39,16 @@ def gen_rows(seed, drift, n=160, start=T0, key="from_time"):
     return out
 
 
+CALL_CASE = (0, 0.00004, 141)     # seed, drift, index of the candle that fires a CALL (found by search)
+PUT_CASE = (13, -0.00004, 147)    # same for PUT
+CALL_N = CALL_CASE[2] + 1
+
+
+def call_rows(extra=0, start=T0):
+    """Deterministic candles whose LAST row fires a CALL under the current rules."""
+    return gen_rows(CALL_CASE[0], CALL_CASE[1], n=CALL_N + extra, start=start)
+
+
 def flat_trend_rows(n=120, start=T0):
     return [{"from_time": start + i * 60, "open": 1.1 + i * 1e-5, "max": 1.1 + i * 1e-5 + 2e-5,
              "min": 1.1 + i * 1e-5 - 2e-5, "close": 1.1 + i * 1e-5 + 1e-5} for i in range(n)]
@@ -93,14 +103,15 @@ def ref_adx(h, l, c, n=14):
 
 def snap(**kw):
     base = dict(ts=T0, open=10.0, high=10.23, low=9.5, close=10.2, ema20=10.1, ema50=10.0, rsi14=60.0,
-                adx_hist=(20.0, 21.0, 22.0, 23.0), plus_di=30.0, minus_di=10.0)
+                adx_hist=(20.0, 21.0, 22.0, 23.0), plus_di=30.0, minus_di=10.0,
+                ema20_prev=10.05, ema50_prev=9.99, atr14=0.4, chop_crosses=0)
     base.update(kw)
     return m.Snapshot(**base)
 
 
 def put_snap(**kw):
-    base = dict(open=10.2, high=10.7, low=9.97, close=10.0, ema20=9.9, ema50=10.0, rsi14=40.0,
-                plus_di=10.0, minus_di=30.0)
+    base = dict(open=10.2, high=10.7, low=9.97, close=10.0, ema20=10.1, ema50=10.3, rsi14=40.0,
+                plus_di=10.0, minus_di=30.0, ema20_prev=10.15, ema50_prev=10.31)
     base.update(kw)
     return snap(**base)
 
@@ -370,6 +381,49 @@ class IndicatorTests(unittest.TestCase):
         self.assertGreater(pdi[-1], mdi[-1])
         self.assertGreater(adx[-1], 40)
 
+    def test_atr_matches_exact_reference_and_hand_value(self):
+        n = 40
+        high, low, close = [11.0] * n, [9.0] * n, [10.0] * n
+        got = m.atr(high, low, close)
+        self.assertTrue(math.isnan(got[13]))
+        self.assertAlmostEqual(got[14], 2.0)
+        self.assertAlmostEqual(got[-1], 2.0)
+        rows = m.normalize_candles(gen_rows(11, 0.00002, n=140))
+        h, l, c = [x.high for x in rows], [x.low for x in rows], [x.close for x in rows]
+        F = lambda x: Fraction(x).limit_denominator(10**9)
+        tr = {i: max(F(h[i]) - F(l[i]), abs(F(h[i]) - F(c[i - 1])), abs(F(l[i]) - F(c[i - 1]))) for i in range(1, 140)}
+        ref = sum(tr[i] for i in range(1, 15)) / 14
+        refs = {14: ref}
+        for i in range(15, 140):
+            ref = (ref * 13 + tr[i]) / 14
+            refs[i] = ref
+        calc = m.atr(h, l, c)
+        for i, v in refs.items():
+            self.assertAlmostEqual(calc[i], float(v), places=8)
+
+    def test_snapshot_uses_slope_lookback_and_atr(self):
+        n = 60
+        ind = {"ema20": [float(i) for i in range(n)], "ema50": [float(i) * 2 for i in range(n)],
+               "rsi14": [60.0] * n, "plus_di": [30.0] * n, "minus_di": [10.0] * n,
+               "adx14": [25.0] * n, "atr14": [0.7] * n}
+        cs = [m.Candle(T0 + 60 * i, 10, 10.1, 9.9, 10) for i in range(n)]
+        sn = m.snapshot_at(cs, ind, 50)
+        self.assertEqual(sn.ema20_prev, 50 - m.EMA_SLOPE_LOOKBACK)
+        self.assertEqual(sn.ema50_prev, 2.0 * (50 - m.EMA_SLOPE_LOOKBACK))
+        self.assertEqual(sn.atr14, 0.7)
+        early = m.snapshot_at(cs, ind, 1)
+        self.assertTrue(math.isnan(early.ema20_prev))
+
+    def test_ema20_cross_counter(self):
+        ema_line = [10.0] * 12
+        mk = lambda closes: [m.Candle(T0 + 60 * i, c, c + 0.01, c - 0.01, c) for i, c in enumerate(closes)]
+        calm = mk([10.1] * 12)
+        zig = mk([10.1, 9.9, 10.1, 9.9, 10.1, 9.9, 10.1, 9.9, 10.1, 9.9, 10.1, 9.9])
+        self.assertEqual(m.ema20_crosses(calm, ema_line, 11, 10), 0)
+        self.assertEqual(m.ema20_crosses(zig, ema_line, 11, 10), 9)
+        touch = mk([10.1, 10.0, 10.1, 10.1, 10.1, 10.1, 10.1, 10.1, 10.1, 10.1, 10.1, 10.1])   # a touch is not a cross
+        self.assertEqual(m.ema20_crosses(touch, ema_line, 11, 10), 0)
+
     def test_no_look_ahead(self):
         cs = m.normalize_candles(gen_rows(3, 0.00004, n=160))
         full = m.compute_indicators(cs)
@@ -394,21 +448,71 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(m.decide(put_snap()), m.Decision("PUT", "SIGNAL"))
 
     def test_wrong_trend_rejected(self):
-        # PUT-style RSI/DI/candle but EMA20 above EMA50 -> treated as CALL trend -> RSI fails
-        self.assertEqual(m.decide(put_snap(ema20=10.1, ema50=10.0)).reason, "RSI_OUT_OF_RANGE")
+        # EMAs say uptrend (and point up) but RSI/DI/candle are the PUT setup -> not a signal
+        up_trend = dict(ema20=10.4, ema50=10.3, ema20_prev=10.35, ema50_prev=10.29)
+        self.assertEqual(m.decide(put_snap(**up_trend)).reason, "RSI_OUT_OF_RANGE")
         self.assertEqual(m.decide(snap(ema20=10.0, ema50=10.0)).reason, "NO_TREND")
 
+    def test_emas_must_both_point_in_trade_direction(self):
+        self.assertEqual(m.decide(snap(ema20_prev=10.2)).reason, "EMA_NOT_POINTING")      # EMA20 falling
+        self.assertEqual(m.decide(snap(ema50_prev=10.0)).reason, "EMA_NOT_POINTING")      # EMA50 flat
+        self.assertEqual(m.decide(snap(ema50_prev=10.5)).reason, "EMA_NOT_POINTING")      # EMA50 falling
+        self.assertEqual(m.decide(put_snap(ema20_prev=10.05)).reason, "EMA_NOT_POINTING")  # EMA20 rising in a PUT
+        self.assertEqual(m.decide(put_snap(ema50_prev=10.3)).reason, "EMA_NOT_POINTING")   # EMA50 flat in a PUT
+
     def test_rsi_outside_range(self):
-        for rsi in (49.9, 70.1):
-            self.assertEqual(m.decide(snap(rsi14=rsi)).reason, "RSI_OUT_OF_RANGE")
-        for rsi in (29.9, 50.1):
-            self.assertEqual(m.decide(put_snap(rsi14=rsi)).reason, "RSI_OUT_OF_RANGE")
+        for rsi in (45.0, 70.1, 90.0):
+            self.assertEqual(m.decide(snap(rsi14=rsi)).reason, "RSI_OUT_OF_RANGE", rsi)
+        for rsi in (29.9, 55.0, 10.0):
+            self.assertEqual(m.decide(put_snap(rsi14=rsi)).reason, "RSI_OUT_OF_RANGE", rsi)
+
+    def test_rsi_dead_zone_around_50(self):
+        for rsi in (48.5, 50.0, 51.99):
+            self.assertEqual(m.decide(snap(rsi14=rsi)).reason, "RSI_NEAR_50", rsi)
+            self.assertEqual(m.decide(put_snap(rsi14=rsi)).reason, "RSI_NEAR_50", rsi)
 
     def test_rsi_boundaries_inclusive(self):
-        for rsi in (50.0, 70.0):
-            self.assertEqual(m.decide(snap(rsi14=rsi)).direction, "CALL")
-        for rsi in (30.0, 50.0):
-            self.assertEqual(m.decide(put_snap(rsi14=rsi)).direction, "PUT")
+        for rsi in (52.0, 70.0):
+            self.assertEqual(m.decide(snap(rsi14=rsi)).direction, "CALL", rsi)
+        for rsi in (30.0, 48.0):
+            self.assertEqual(m.decide(put_snap(rsi14=rsi)).direction, "PUT", rsi)
+
+    def test_choppy_ema20_blocks_trade(self):
+        self.assertEqual(m.decide(snap(chop_crosses=2)).direction, "CALL")
+        self.assertEqual(m.decide(snap(chop_crosses=3)).reason, "CHOPPY_EMA20")
+        self.assertEqual(m.decide(put_snap(chop_crosses=5)).reason, "CHOPPY_EMA20")
+
+    def test_pullback_required(self):
+        # CALL: low must come within 0.5 x ATR (0.2) of EMA20 (10.1) and the candle must close above it
+        self.assertEqual(m.decide(snap(low=10.31, open=10.35, close=10.45, high=10.46)).reason, "NO_PULLBACK")
+        self.assertEqual(m.decide(snap(ema20=10.25)).reason, "NO_PULLBACK")                 # closes below EMA20 (10.2 < 10.25)
+        self.assertEqual(m.decide(snap(low=10.3, open=10.3, close=10.4, high=10.41)).reason, "NO_PULLBACK")
+        # PUT mirror: high must reach EMA20 - 0.2 and the candle must close below EMA20
+        self.assertEqual(m.decide(put_snap(high=9.85, open=9.84, close=9.7, low=9.6)).reason, "NO_PULLBACK")
+        self.assertEqual(m.decide(put_snap(ema20=9.95)).reason, "NO_PULLBACK")              # closes above EMA20 (10.0 > 9.95)
+
+    def test_pullback_reach_boundary(self):
+        # reach limit = ema20 + 0.5*atr = 10.3: just inside passes the pullback rule (then fails the hammer rule)
+        self.assertEqual(m.decide(snap(low=10.29, open=10.31, close=10.45, high=10.46, atr14=0.4)).reason,
+                         "NO_REJECTION_CANDLE")
+        # just outside fails the pullback rule itself
+        self.assertEqual(m.decide(snap(low=10.31, open=10.32, close=10.45, high=10.46, atr14=0.4)).reason,
+                         "NO_PULLBACK")
+
+    def test_signal_flags_adx_above_preferred_25(self):
+        rows = call_rows()
+        res = m.process_cycle(rows, now_after(rows), "EURUSD_OTC", m.PairState())
+        self.assertEqual(res.signal.adx_above_preferred_25, res.signal.adx14 > 25)
+
+    def test_adx_rising_switch(self):
+        flat = snap(adx_hist=(25.0, 24.0, 23.0, 22.0))
+        self.assertEqual(m.decide(flat).reason, "ADX_NOT_RISING")
+        old = m.REQUIRE_ADX_RISING
+        m.REQUIRE_ADX_RISING = False
+        try:
+            self.assertEqual(m.decide(flat).direction, "CALL")
+        finally:
+            m.REQUIRE_ADX_RISING = old
 
     def test_adx_below_threshold(self):
         self.assertEqual(m.decide(snap(adx_hist=(15.0, 16.0, 17.0, 19.99))).reason, "ADX_BELOW_20")
@@ -439,10 +543,9 @@ class StrategyTests(unittest.TestCase):
             {"open": o, "close": c, "high": hi, "low": lo}, d)
         # textbook hammer: small body near the top, long lower wick, tiny upper wick
         self.assertTrue(h(10.00, 10.20, 10.23, 9.50))
-        # colour is not part of the hammer shape (REJ_REQUIRE_CLOSE_DIRECTION is False)
-        self.assertTrue(h(10.20, 10.00, 10.23, 9.50))
-        # doji-style hammer (zero body)
-        self.assertTrue(h(10.0, 10.0, 10.01, 9.50))
+        # user's rules: CALL needs a GREEN candle, so a red hammer and a doji are rejected
+        self.assertFalse(h(10.20, 10.00, 10.23, 9.50))
+        self.assertFalse(h(10.0, 10.0, 10.01, 9.50))
         # body too large (not "small body")
         self.assertFalse(h(9.7, 10.2, 10.23, 9.5))
         # lower wick not long enough (< 60% of range)
@@ -450,7 +553,8 @@ class StrategyTests(unittest.TestCase):
         # long upper wick as well (not "little or no" opposite wick)
         self.assertFalse(h(10.0, 10.1, 10.9, 9.2))
         # inverted hammer for PUT mirrors the rule on the upper wick
-        self.assertTrue(h(10.2, 10.0, 10.7, 9.97, "PUT"))
+        self.assertTrue(h(10.2, 10.0, 10.7, 9.97, "PUT"))              # red candle, long upper wick
+        self.assertFalse(h(10.0, 10.2, 10.7, 9.97, "PUT"))             # green candle is not a bearish rejection
         self.assertFalse(h(10.2, 10.0, 10.23, 9.50, "PUT"))
         # zero range and unknown direction
         self.assertFalse(h(1, 1, 1, 1))
@@ -469,13 +573,13 @@ class StrategyTests(unittest.TestCase):
         # body > 1/3 of range (also breaks the wick rule; shape clearly not a hammer)
         self.assertFalse(h(9.4, 9.9, 10.0, 9.0))
 
-    def test_directional_close_switch(self):
-        bearish_hammer = {"open": 10.2, "close": 10.0, "high": 10.23, "low": 9.5}
-        self.assertTrue(m.rejection_candle(bearish_hammer, "CALL"))
+    def test_colour_switch(self):
+        red_hammer = {"open": 10.2, "close": 10.0, "high": 10.23, "low": 9.5}
+        self.assertFalse(m.rejection_candle(red_hammer, "CALL"))          # default: colour required
         old = m.REJ_REQUIRE_CLOSE_DIRECTION
-        m.REJ_REQUIRE_CLOSE_DIRECTION = True
+        m.REJ_REQUIRE_CLOSE_DIRECTION = False
         try:
-            self.assertFalse(m.rejection_candle(bearish_hammer, "CALL"))
+            self.assertTrue(m.rejection_candle(red_hammer, "CALL"))        # shape only
         finally:
             m.REJ_REQUIRE_CLOSE_DIRECTION = old
 
@@ -484,7 +588,7 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(m.decide(snap(adx_hist=(float("nan"), 1, 2, 3))).reason, "INSUFFICIENT_HISTORY")
 
     def test_end_to_end_call_and_put_through_pipeline(self):
-        for seed, drift, idx, want in ((3, 0.00004, 135, "CALL"), (5, -0.00004, 147, "PUT")):
+        for (seed, drift, idx), want in ((CALL_CASE, "CALL"), (PUT_CASE, "PUT")):
             rows = gen_rows(seed, drift)[:idx + 1]
             res = m.process_cycle(rows, now_after(rows), "EURUSD_OTC", m.PairState())
             self.assertEqual(res.status, "SIGNAL", res.reason)
@@ -502,7 +606,7 @@ class StrategyTests(unittest.TestCase):
             self.assertEqual(res.signal.note, "DRY_SIGNAL_ONLY_NO_ORDER")
 
     def test_signal_is_only_on_closed_candle(self):
-        rows = gen_rows(3, 0.00004)[:136]
+        rows = call_rows()
         forming_now = rows[-1]["from_time"] + 20      # signal candle still forming
         res = m.process_cycle(rows, forming_now, "EURUSD_OTC", m.PairState())
         self.assertNotEqual(res.status, "SIGNAL")     # evaluates the previous closed candle instead
@@ -512,7 +616,7 @@ class StrategyTests(unittest.TestCase):
 # ---------------------------------------------------------------- duplicates / active
 class DuplicateTests(unittest.TestCase):
     def setUp(self):
-        self.rows = gen_rows(3, 0.00004)[:136]
+        self.rows = call_rows()
         self.now = now_after(self.rows)
 
     def test_same_candle_not_reevaluated(self):
@@ -545,7 +649,7 @@ class DuplicateTests(unittest.TestCase):
     def test_active_window_set_after_signal(self):
         st = m.PairState()
         res = m.process_cycle(self.rows, self.now, "EURUSD_OTC", st)
-        self.assertEqual(st.active_until, self.rows[-1]["from_time"] + 60 + 120)
+        self.assertEqual(st.active_until, self.rows[-1]["from_time"] + 60 + m.EXPIRY_SECONDS)
         self.assertEqual(res.signal.sim_expiry_utc, m.iso_utc(st.active_until))
 
     def test_pairs_have_independent_state(self):
@@ -556,9 +660,14 @@ class DuplicateTests(unittest.TestCase):
 
 # ---------------------------------------------------------------- backtest / settlement
 class BacktestTests(unittest.TestCase):
-    def test_settle_win_loss_tie(self):
-        def fut(o, c):
-            return [m.Candle(T0 + 60, o, max(o, c), min(o, c), o), m.Candle(T0 + 120, o, max(o, c), min(o, c), c)]
+    def test_settle_win_loss_tie_one_minute_expiry(self):
+        def fut(entry, close1, close2=None, close3=None):
+            cs = [m.Candle(T0 + 60, entry, max(entry, close1), min(entry, close1), close1)]
+            for k, c in enumerate((close2, close3), start=2):
+                if c is not None:
+                    cs.append(m.Candle(T0 + 60 * k, entry, max(entry, c), min(entry, c), c))
+            return cs
+        self.assertEqual(m.EXPIRY_CANDLES, 1)
         win = m.settle_proxy(T0, "CALL", fut(1.0, 1.1))
         loss = m.settle_proxy(T0, "PUT", fut(1.0, 1.1))
         tie = m.settle_proxy(T0, "CALL", fut(1.0, 1.0))
@@ -566,20 +675,27 @@ class BacktestTests(unittest.TestCase):
         self.assertEqual((loss["outcome_proxy"], loss["net_pnl_proxy_usd"]), ("LOSS", -1.0))
         self.assertEqual((tie["outcome_proxy"], tie["net_pnl_proxy_usd"]), ("TIE", 0.0))
         self.assertIn("NOT_BROKER", win["settlement_type"])
+        # later candles do not change the 1-minute result, but 2/3-minute horizons use them
+        two = fut(1.0, 1.1, 0.9, 1.2)
+        self.assertEqual(m.settle_proxy(T0, "CALL", two)["outcome_proxy"], "WIN")
+        self.assertEqual(m.settle_proxy(T0, "CALL", two, horizon=2)["outcome_proxy"], "LOSS")
+        self.assertEqual(m.settle_proxy(T0, "CALL", two, horizon=3)["outcome_proxy"], "WIN")
 
     def test_settle_requires_contiguous_future(self):
-        bad = [m.Candle(T0 + 60, 1, 1, 1, 1), m.Candle(T0 + 300, 1, 1, 1, 1)]
+        bad = [m.Candle(T0 + 300, 1, 1, 1, 1)]
         with self.assertRaises(m.DataError):
             m.settle_proxy(T0, "CALL", bad)
         with self.assertRaises(m.DataError):
-            m.settle_proxy(T0, "CALL", bad[:1])
+            m.settle_proxy(T0, "CALL", [])
+        with self.assertRaises(m.DataError):
+            m.settle_proxy(T0, "CALL", [m.Candle(T0 + 60, 1, 1, 1, 1)], horizon=2)
 
     def test_backtest_spacing_and_stats(self):
-        cs = m.normalize_candles(gen_rows(3, 0.00004, n=400))
+        cs = m.normalize_candles(gen_rows(8, 0.00004, n=600))
         recs = m.run_backtest(cs)
         self.assertGreater(len(recs), 0)
         times = [m.epoch_seconds(r["signal_candle_open_utc"]) for r in recs]
-        self.assertTrue(all(b - a >= 120 for a, b in zip(times, times[1:])))   # never overlapping
+        self.assertTrue(all(b - a >= m.EXPIRY_SECONDS for a, b in zip(times, times[1:])))   # never overlapping
         stats = m.summarize_records(recs)
         self.assertEqual(stats["trades"], len(recs))
         self.assertAlmostEqual(stats["break_even_win_rate"], 0.5435, places=4)
@@ -776,9 +892,9 @@ def scan_args(tmp, cycles=2, **kw):
 
 
 class ScanTests(unittest.TestCase):
-    def fresh(self, clock, seed=3, drift=0.00004):
+    def fresh(self, clock):
         last_open = (int(clock.t) // 60 - 1) * 60
-        return gen_rows(seed, drift, n=136, start=last_open - 135 * 60)
+        return call_rows(start=last_open - (CALL_N - 1) * 60)
 
     def run_scan(self, broker, clock, cycles=2, sleeper=None, **kw):
         tmp = tempfile.mkdtemp()
@@ -802,7 +918,7 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(skipped, {"EURUSD_OTC": "ambiguous catalogue entry"})
 
     def test_scan_isolates_failures_and_signals_only_from_valid_pairs(self):
-        clock = Clock(T0 + 135 * 60 + 65 + 60 * 10)
+        clock = Clock(T0 + 141 * 60 + 65 + 60 * 10)
         bad = lambda: [dict(r, high=r["low"] - 0.01) for r in self.fresh(clock)]
         broker = FakeMultiBroker(SCAN_CAT, {76: lambda: self.fresh(clock), 81: lambda: self.fresh(clock),
                                             85: bad})
@@ -822,7 +938,7 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(broker.closes, 1)
 
     def test_transport_error_on_one_pair_does_not_stop_others(self):
-        clock = Clock(T0 + 135 * 60 + 65 + 600)
+        clock = Clock(T0 + 141 * 60 + 65 + 600)
         broker = FakeMultiBroker(SCAN_CAT, {76: lambda: ConnectionResetError("ws"), 81: lambda: self.fresh(clock),
                                             85: lambda: self.fresh(clock)})
         code, summary, _, _ = self.run_scan(broker, clock, cycles=1)
@@ -831,7 +947,7 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(summary["signals"], 2)
 
     def test_duplicate_suppressed_per_pair_across_cycles(self):
-        clock = Clock(T0 + 135 * 60 + 65 + 600)
+        clock = Clock(T0 + 141 * 60 + 65 + 600)
         frozen = self.fresh(clock)                       # same candles both cycles; clock advance keeps them fresh
         for r in frozen:
             pass
@@ -842,7 +958,7 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(summary["per_pair"]["EURUSD_OTC"]["duplicates"], 1)
 
     def test_pair_that_closes_is_dropped_on_refresh(self):
-        clock = Clock(T0 + 135 * 60 + 65 + 600)
+        clock = Clock(T0 + 141 * 60 + 65 + 600)
         cat = {k: dict(v) for k, v in SCAN_CAT.items()}
         broker = FakeMultiBroker(cat, {76: lambda: self.fresh(clock), 81: lambda: self.fresh(clock),
                                        85: lambda: self.fresh(clock)})
@@ -904,6 +1020,22 @@ class ScanTests(unittest.TestCase):
         code, summary, logs, _ = self.run_scan(Bad(SCAN_CAT, {}), clock, cycles=1)
         self.assertEqual((code, summary["aborted"]), (1, "AUTH_OR_CONNECT_FAIL"))
 
+    def test_default_runtime_scales_with_cycles(self):
+        import os
+        for k in ("IQ_EMAIL", "IQ_PASS"):
+            os.environ.pop(k, None)
+        seen = {}
+        orig = m.run_scan
+        async def spy(args, *a, **k):
+            seen["rt"] = args.max_runtime
+            return 0
+        m.run_scan = spy
+        try:
+            m.main(["--mode", "scan", "--cycles", "200", "--output-dir", tempfile.mkdtemp()])
+        finally:
+            m.run_scan = orig
+        self.assertEqual(seen["rt"], 200 * 60 + 900)
+
     def test_scan_cli_requires_credentials(self):
         import os
         for k in ("IQ_EMAIL", "IQ_PASS"):
@@ -914,18 +1046,21 @@ class ScanTests(unittest.TestCase):
 
 class ForwardLedgerTests(unittest.TestCase):
     CAT = {76: {"ticker": "EURUSD-OTC", "is_open": True}}
+    S = CALL_CASE[2]          # index of the signal candle
 
-    def run_two_cycles(self, rows):
-        s_idx = 135
-        clock = Clock(rows[s_idx]["from_time"] + 65)
+    def rows_for(self):
+        return call_rows(extra=4)            # signal at S, then 4 more candles
+
+    def run_two_cycles(self, rows, first_view):
+        clock = Clock(rows[self.S]["from_time"] + 65)
         calls = {"n": 0}
 
         def handler():
             calls["n"] += 1
-            return rows[:136] if calls["n"] == 1 else rows[:138]
+            return first_view if calls["n"] == 1 else rows[:self.S + 4]     # S+1..S+3 now closed
 
         async def sleeper(_):
-            clock.t = rows[137]["from_time"] + 65
+            clock.t = rows[self.S + 3]["from_time"] + 65
         broker = FakeMultiBroker(self.CAT, {76: handler})
         tmp = tempfile.mkdtemp()
         with self.assertLogs("iq_otc_trend_rider", level="INFO") as cm:
@@ -934,32 +1069,54 @@ class ForwardLedgerTests(unittest.TestCase):
         summary = json.loads((Path(tmp) / "scan_summary.json").read_text())
         return code, summary, "\n".join(cm.output), Path(tmp), broker
 
-    def test_signal_is_settled_by_proxy_after_two_candles(self):
-        rows = gen_rows(3, 0.00004, n=140)
-        code, summary, logs, tmp, broker = self.run_two_cycles(rows)
-        self.assertEqual(code, 0)
+    def read_ledger(self, tmp):
         import csv
         with (tmp / "scan_forward_ledger.csv").open() as fh:
-            ledger = list(csv.DictReader(fh))
+            return list(csv.DictReader(fh))
+
+    def test_signal_is_scored_at_three_horizons(self):
+        rows = self.rows_for()
+        S = self.S
+        code, summary, logs, tmp, broker = self.run_two_cycles(rows, rows[:S + 1])
+        self.assertEqual(code, 0)
+        ledger = self.read_ledger(tmp)
         self.assertEqual(len(ledger), 1)
         row = ledger[0]
-        self.assertEqual(row["pair"], "EURUSD_OTC")
-        self.assertEqual(row["signal_candle_open_utc"], m.iso_utc(rows[135]["from_time"]))
-        entry, exit_ = rows[136]["open"], rows[137]["close"]
-        won = exit_ > entry          # the idx-135 signal is a CALL (see end-to-end test)
-        self.assertEqual(row["direction"], "CALL")
-        self.assertEqual(row["outcome_proxy"], "WIN" if won else ("TIE" if exit_ == entry else "LOSS"))
+        self.assertEqual((row["pair"], row["direction"]), ("EURUSD_OTC", "CALL"))
+        self.assertEqual(row["signal_candle_open_utc"], m.iso_utc(rows[S]["from_time"]))
+        entry = rows[S + 1]["open"]
         self.assertAlmostEqual(float(row["entry_proxy_open"]), entry)
+        for h in (1, 2, 3):
+            exit_ = rows[S + h]["close"]
+            want = "WIN" if exit_ > entry else ("TIE" if exit_ == entry else "LOSS")
+            self.assertAlmostEqual(float(row[f"exit_close_{h}m"]), exit_)
+            self.assertEqual(row[f"outcome_proxy_{h}m"], want)
+        self.assertEqual(row["outcome_proxy"], row["outcome_proxy_1m"])      # primary expiry = 1 minute
+        self.assertEqual(row["outcome_at_signal_price_1m"], "")             # no forming candle in this fake feed
         self.assertIn("NOT_BROKER", row["settlement_type"])
         self.assertIn("DRY_SETTLED", logs)
         self.assertEqual(summary["forward_test"]["trades"], 1)
+        self.assertEqual(set(summary["forward_test_by_horizon"]), {f"{h}m_{k}" for h in (1, 2, 3)
+                                                                   for k in ("next_open", "signal_price")})
         self.assertEqual(summary["order_count"], 0)
         self.assertEqual(broker.order_calls, 0)
 
+    def test_price_at_signal_time_is_recorded_and_scored(self):
+        rows = self.rows_for()
+        S = self.S
+        forming = dict(rows[S + 1], close=rows[S + 1]["open"] + 0.00007)       # price seen when the signal fired
+        code, summary, logs, tmp, _ = self.run_two_cycles(rows, rows[:S + 1] + [forming])
+        row = self.read_ledger(tmp)[0]
+        self.assertAlmostEqual(float(row["entry_price_at_signal"]), forming["close"])
+        self.assertAlmostEqual(float(row["signal_delay_s"]), 5.0, places=1)
+        exit1 = rows[S + 1]["close"]
+        want = "WIN" if exit1 > forming["close"] else ("TIE" if exit1 == forming["close"] else "LOSS")
+        self.assertEqual(row["outcome_at_signal_price_1m"], want)
+
     def test_signal_still_pending_when_run_ends_early(self):
-        rows = gen_rows(3, 0.00004, n=140)
-        clock = Clock(rows[135]["from_time"] + 65)
-        broker = FakeMultiBroker(self.CAT, {76: lambda: rows[:136]})
+        rows = self.rows_for()
+        clock = Clock(rows[self.S]["from_time"] + 65)
+        broker = FakeMultiBroker(self.CAT, {76: lambda: rows[:self.S + 1]})
         tmp = tempfile.mkdtemp()
         with self.assertLogs("iq_otc_trend_rider", level="INFO"):
             asyncio.run(m.run_scan(scan_args(tmp, 1), client_factory=lambda: m.ReadOnlyIQ(broker),
@@ -971,21 +1128,29 @@ class ForwardLedgerTests(unittest.TestCase):
         self.assertTrue((Path(tmp) / "scan_forward_ledger.csv").read_text().startswith("pair,"))
 
     def test_unsettled_signal_dropped_with_warning(self):
-        rows = [dict(r) for r in gen_rows(3, 0.00004, n=136)]
-        pending = [{"pair": "EURUSD_OTC", "ts": rows[135]["from_time"] - 600, "direction": "CALL"}]
+        rows = self.rows_for()
+        pending = [{"pair": "EURUSD_OTC", "ts": rows[self.S]["from_time"] - 600, "direction": "CALL"}]
         ledger = []
         with self.assertLogs("iq_otc_trend_rider", level="WARNING") as cm:
-            m._settle_pending(pending, ledger, "EURUSD_OTC", rows[:60], rows[59]["from_time"] + 5000)
+            m._settle_pending(pending, ledger, "EURUSD_OTC", rows[:60], rows[self.S]["from_time"] + 5000)
         self.assertEqual((pending, ledger), ([], []))
         self.assertIn("DRY_UNSETTLED", cm.output[0])
 
     def test_other_pairs_pending_untouched(self):
-        rows = gen_rows(3, 0.00004, n=140)
+        rows = self.rows_for()
         pending = [{"pair": "GBPUSD_OTC", "ts": rows[100]["from_time"], "direction": "PUT"}]
         ledger = []
         m._settle_pending(pending, ledger, "EURUSD_OTC", rows, rows[-1]["from_time"] + 70)
         self.assertEqual(len(pending), 1)
         self.assertEqual(ledger, [])
+
+    def test_horizon_summary_counts(self):
+        recs = [{"outcome_proxy_1m": "WIN", "outcome_at_signal_price_1m": "LOSS"},
+                {"outcome_proxy_1m": "LOSS", "outcome_at_signal_price_1m": ""}]
+        out = m.horizon_summary(recs)
+        self.assertEqual((out["1m_next_open"]["wins"], out["1m_next_open"]["losses"]), (1, 1))
+        self.assertEqual(out["1m_signal_price"]["n"], 1)
+        self.assertEqual(out["2m_next_open"]["n"], 0)
 
 
 # ---------------------------------------------------------------- safety
@@ -1123,7 +1288,7 @@ def poll_args(tmp, cycles=3, **kw):
 
 class ReliabilityTests(unittest.TestCase):
     def run_poll(self, broker_factory, cycles=3, clock_start=None, **kw):
-        rows = gen_rows(3, 0.00004)[:136]
+        rows = call_rows()
         start = clock_start if clock_start is not None else rows[-1]["from_time"] + 65
         clock = self.clock = Clock(start)
         tmp = tempfile.mkdtemp()
@@ -1135,7 +1300,7 @@ class ReliabilityTests(unittest.TestCase):
         return code, summary, "\n".join(cm.output), Path(tmp)
 
     def good_rows(self):
-        return gen_rows(3, 0.00004)[:136]
+        return call_rows()
 
     def test_happy_path_signal_then_duplicate_and_no_orders(self):
         rows = self.good_rows()
@@ -1200,7 +1365,7 @@ class ReliabilityTests(unittest.TestCase):
         def factory():
             def fresh():   # same values, timestamps re-based to the (advancing) fake clock
                 last_open = (int(self.clock.t) // 60 - 1) * 60
-                return gen_rows(3, 0.00004, n=136, start=last_open - 135 * 60)
+                return call_rows(start=last_open - (CALL_N - 1) * 60)
             b = FakeBroker(fetch_script=[TimeoutError("t1"), TimeoutError("t2")] if not brokers else [fresh])
             brokers.append(b)
             return b
@@ -1300,7 +1465,7 @@ class ReliabilityTests(unittest.TestCase):
 class CliTests(unittest.TestCase):
     def test_offline_mode_roundtrip(self):
         tmp = Path(tempfile.mkdtemp())
-        rows = gen_rows(3, 0.00004, n=400)
+        rows = gen_rows(8, 0.00004, n=600)
         with (tmp / "c.csv").open("w", newline="") as fh:
             import csv
             w = csv.DictWriter(fh, fieldnames=["from_time", "open", "high", "low", "close"])
@@ -1325,6 +1490,8 @@ class CliTests(unittest.TestCase):
     def test_argument_limits(self):
         with self.assertRaises(SystemExit):
             m.main(["--cycles", "0"])
+        with self.assertRaises(SystemExit):
+            m.main(["--cycles", str(m.MAX_CYCLES + 1)])
         with self.assertRaises(SystemExit):
             m.main(["--limit", "50"])
         with self.assertRaises(SystemExit):
@@ -1352,7 +1519,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_timeout_and_python(self):
         job = next(iter(self.wf["jobs"].values()))
-        self.assertLessEqual(job["timeout-minutes"], 45)
+        self.assertLessEqual(job["timeout-minutes"], 355)   # GitHub hosted jobs end at 360 min
         py = [s for s in job["steps"] if "setup-python" in s.get("uses", "")][0]
         self.assertEqual(str(py["with"]["python-version"]), "3.12")
 
