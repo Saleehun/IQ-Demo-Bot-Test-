@@ -1153,6 +1153,200 @@ class ForwardLedgerTests(unittest.TestCase):
         self.assertEqual(out["2m_next_open"]["n"], 0)
 
 
+
+# ---------------------------------------------------------------- replay / history
+def two_pair_candles(n=600, gap=None):
+    a, b = gen_rows(8, 0.00004, n=n), gen_rows(13, -0.00004, n=n)
+    if gap:
+        del a[gap[0]:gap[1]]
+    return {"AAAUSD_OTC": m.normalize_candles(a), "BBBUSD_OTC": m.normalize_candles(b)}
+
+
+class ReplayTests(unittest.TestCase):
+    def test_every_evaluation_is_counted_once_in_the_funnel(self):
+        res = m.replay_pairs(two_pair_candles())
+        per_pair_eval = 600 - 3 - (m.MIN_CONTIGUOUS_CANDLES - 1)
+        self.assertEqual(res["evaluations"], 2 * per_pair_eval)
+        self.assertEqual(sum(res["rule_funnel_first_failed_rule"].values()), res["evaluations"])
+        self.assertEqual(res["rule_funnel_first_failed_rule"].get("SIGNAL", 0),
+                         res["signals"] + res["blocked_by_active_signal"])
+        self.assertGreaterEqual(res["signals"], 3)
+        self.assertEqual(res["primary"]["trades"], res["signals"])
+        self.assertEqual(res["per_pair"]["AAAUSD_OTC"]["evaluated"], per_pair_eval)
+
+    def test_records_cover_all_horizons_and_halves_add_up(self):
+        res = m.replay_pairs(two_pair_candles())
+        recs = res["_records"]
+        for r in recs:
+            for h in m.SETTLE_HORIZONS:
+                self.assertIn(r[f"outcome_proxy_{h}m"], ("WIN", "LOSS", "TIE"))
+            self.assertEqual(r["outcome_proxy"], r[f"outcome_proxy_{m.EXPIRY_CANDLES}m"])
+            self.assertEqual(r["outcome_at_signal_price_1m"], "")        # no live price in history
+        self.assertEqual(res["first_half_by_time"]["trades"] + res["second_half_by_time"]["trades"], len(recs))
+        self.assertEqual(res["by_direction"]["CALL"]["trades"] + res["by_direction"]["PUT"]["trades"], len(recs))
+        self.assertEqual(res["by_horizon"]["1m_next_open"]["n"], len(recs))
+
+    def test_replay_scores_with_future_candles_only(self):
+        # a signal's result must come from candles AFTER the signal candle
+        cs = two_pair_candles()
+        res = m.replay_pairs(cs)
+        by_ts = {c.ts: c for c in cs["AAAUSD_OTC"]}
+        rec = next(r for r in res["_records"] if r["pair"] == "AAAUSD_OTC")
+        sig_ts = int(m.epoch_seconds(rec["signal_candle_open_utc"]))
+        self.assertAlmostEqual(float(rec["entry_proxy_open"]), by_ts[sig_ts + 60].open)
+        self.assertAlmostEqual(float(rec["exit_close_1m"]), by_ts[sig_ts + 60].close)
+        self.assertAlmostEqual(float(rec["exit_close_3m"]), by_ts[sig_ts + 180].close)
+
+    def test_truncated_history_gives_identical_earlier_signals(self):
+        full = m.replay_pairs(two_pair_candles(600))["_records"]
+        part = m.replay_pairs(two_pair_candles(450))["_records"]
+        cutoff = m.iso_utc(T0 + 60 * (450 - 4))
+        early_full = [(r["pair"], r["signal_candle_open_utc"], r["direction"]) for r in full
+                      if r["signal_candle_open_utc"] < cutoff]
+        early_part = [(r["pair"], r["signal_candle_open_utc"], r["direction"]) for r in part
+                      if r["signal_candle_open_utc"] < cutoff]
+        self.assertEqual(early_full, early_part)        # no look-ahead: later data never changes earlier decisions
+
+    def test_gap_splits_runs_and_short_runs_are_unused(self):
+        res = m.replay_pairs(two_pair_candles(600, gap=(300, 310)))
+        st = res["per_pair"]["AAAUSD_OTC"]
+        self.assertEqual(st["gaps"], 1)
+        self.assertEqual(st["usable_runs"], 2)
+        self.assertLess(st["evaluated"], res["per_pair"]["BBBUSD_OTC"]["evaluated"])
+
+    def test_empty_replay_is_safe(self):
+        res = m.replay_pairs({"X_OTC": m.normalize_candles(flat_trend_rows(50))})
+        self.assertEqual((res["evaluations"], res["signals"]), (0, 0))
+        self.assertIsNone(res["signals_per_1000_evaluations"])
+
+    def test_candle_csv_roundtrip(self):
+        tmp = Path(tempfile.mkdtemp())
+        cs = two_pair_candles(130)
+        m.write_candle_csv(tmp / "c.csv", cs)
+        by_pair, skipped = m.group_candle_rows(m.read_candle_csv(tmp / "c.csv"), "DEFAULT")
+        self.assertEqual(skipped, {})
+        self.assertEqual({p: [c.ts for c in v] for p, v in by_pair.items()},
+                         {p: [c.ts for c in v] for p, v in cs.items()})
+        self.assertAlmostEqual(by_pair["BBBUSD_OTC"][5].close, cs["BBBUSD_OTC"][5].close, places=9)
+
+    def test_group_rows_isolates_bad_pair(self):
+        rows = [dict(r, pair="GOOD_OTC") for r in flat_trend_rows(120)] + \
+               [{"pair": "BAD_OTC", "id": "5", "open": 1, "high": 1, "low": 1, "close": 1}]
+        by_pair, skipped = m.group_candle_rows(rows, "X")
+        self.assertEqual(list(by_pair), ["GOOD_OTC"])
+        self.assertIn("MALFORMED", skipped["BAD_OTC"])
+
+
+class HistoryModeTests(unittest.TestCase):
+    CAT = {76: {"ticker": "EURUSD-OTC", "is_open": True}, 81: {"ticker": "GBPUSD-OTC", "is_open": True},
+           85: {"ticker": "USDJPY-OTC", "is_open": True}, 79: {"ticker": "EURJPY-OTC", "is_open": False},
+           9999: {"ticker": "BTCUSD-OTC", "is_open": True}}
+
+    def history_rows(self, clock, seed, drift, n=600, forming=True):
+        last_open = (int(clock.t) // 60 - 1) * 60
+        rows = gen_rows(seed, drift, n=n, start=last_open - (n - 1) * 60)
+        if forming:
+            rows.append(dict(rows[-1], from_time=last_open + 60))      # the still-forming candle
+        return rows
+
+    def run_history(self, broker, clock, limit=1000, **kw):
+        tmp = tempfile.mkdtemp()
+        args = SimpleNamespace(catalogue="turbo", limit=limit, max_runtime=1800.0, output_dir=Path(tmp), **kw)
+        with self.assertLogs("iq_otc_trend_rider", level="INFO") as cm:
+            code = asyncio.run(m.run_history(args, client_factory=lambda: m.ReadOnlyIQ(broker), clock=clock))
+        summary = json.loads((Path(tmp) / "history_summary.json").read_text())
+        return code, summary, "\n".join(cm.output), Path(tmp)
+
+    def test_history_downloads_all_open_forex_pairs_and_replays(self):
+        clock = Clock(T0 + 10_000 * 60 + 65)
+        broker = FakeMultiBroker(self.CAT, {76: lambda: self.history_rows(clock, 8, 0.00004),
+                                            81: lambda: self.history_rows(clock, 13, -0.00004),
+                                            85: lambda: self.history_rows(clock, 8, 0.00004)})
+        code, summary, logs, tmp = self.run_history(broker, clock)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(summary["fetched"]), ["EURUSD_OTC", "GBPUSD_OTC", "USDJPY_OTC"])
+        self.assertEqual(sorted(set(broker.fetched)), [76, 81, 85])          # BTC / closed pair never fetched
+        self.assertTrue(all(v["candles"] == 600 for v in summary["fetched"].values()))   # forming candle dropped
+        self.assertGreater(summary["replay"]["evaluations"], 1000)
+        self.assertEqual(summary["order_count"], 0)
+        self.assertEqual(broker.order_calls, 0)
+        by_pair, _ = m.group_candle_rows(m.read_candle_csv(tmp / "candles_history.csv"), "X")
+        self.assertEqual(len(by_pair), 3)
+        self.assertTrue((tmp / "history_ledger.csv").exists())
+        self.assertIn("REPLAY_SUMMARY", logs)
+        self.assertEqual(broker.closes, 1)
+
+    def test_one_failing_pair_does_not_stop_history(self):
+        clock = Clock(T0 + 10_000 * 60 + 65)
+        broker = FakeMultiBroker(self.CAT, {76: lambda: ConnectionResetError("ws"),
+                                            81: lambda: self.history_rows(clock, 13, -0.00004),
+                                            85: lambda: []})
+        code, summary, logs, _ = self.run_history(broker, clock)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(summary["fetched"]), ["GBPUSD_OTC"])
+        self.assertEqual(set(summary["failed"]), {"EURUSD_OTC", "USDJPY_OTC"})
+        self.assertIn("TRANSPORT_FAIL", summary["failed"]["EURUSD_OTC"])
+        self.assertIn("EMPTY", summary["failed"]["USDJPY_OTC"])
+
+    def test_nothing_fetched_exits_nonzero(self):
+        clock = Clock(T0 + 10_000 * 60 + 65)
+        broker = FakeMultiBroker(self.CAT, {76: lambda: [], 81: lambda: [], 85: lambda: []})
+        code, summary, _, tmp = self.run_history(broker, clock)
+        self.assertEqual((code, summary["aborted"]), (1, "NO_DATA"))
+        self.assertFalse((tmp / "candles_history.csv").exists())
+
+    def test_auth_failure_and_no_pairs(self):
+        clock = Clock(T0 + 1000)
+
+        class Bad(FakeMultiBroker):
+            async def start(self): raise PermissionError("nope hunter2")
+        import os
+        os.environ["IQ_PASS"] = "hunter2"          # redaction works on the configured secret
+        try:
+            code, summary, logs, _ = self.run_history(Bad(self.CAT, {}), clock)
+        finally:
+            os.environ.pop("IQ_PASS", None)
+        self.assertEqual((code, summary["aborted"]), (1, "AUTH_OR_CONNECT_FAIL"))
+        self.assertNotIn("hunter2", logs)
+        self.assertIn("***", logs)
+        code, summary, _, _ = self.run_history(FakeMultiBroker({79: {"ticker": "EURJPY-OTC", "is_open": False}}, {}), clock)
+        self.assertEqual((code, summary["aborted"]), (1, "CATALOGUE_FAIL"))
+
+    def test_runtime_limit_stops_download(self):
+        clock = Clock(T0 + 10_000 * 60 + 65)
+        broker = FakeMultiBroker(self.CAT, {76: lambda: self.history_rows(clock, 8, 0.00004),
+                                            81: lambda: self.history_rows(clock, 13, -0.00004),
+                                            85: lambda: self.history_rows(clock, 8, 0.00004)})
+        tmp = tempfile.mkdtemp()
+        args = SimpleNamespace(catalogue="turbo", limit=1000, max_runtime=-1.0, output_dir=Path(tmp))
+        with self.assertLogs("iq_otc_trend_rider", level="INFO"):
+            code = asyncio.run(m.run_history(args, client_factory=lambda: m.ReadOnlyIQ(broker), clock=clock))
+        self.assertEqual(code, 1)
+        self.assertEqual(broker.fetched, [])
+
+    def test_cli_limits_and_defaults(self):
+        import os
+        for k in ("IQ_EMAIL", "IQ_PASS"):
+            os.environ.pop(k, None)
+        seen = {}
+        orig_h, orig_s = m.run_history, m.run_scan
+
+        async def spy_h(args, *a, **k):
+            seen["history"] = args.limit
+            return 0
+
+        async def spy_s(args, *a, **k):
+            seen["scan"] = args.limit
+            return 0
+        m.run_history, m.run_scan = spy_h, spy_s
+        try:
+            m.main(["--mode", "history", "--output-dir", tempfile.mkdtemp()])
+            m.main(["--mode", "scan", "--limit", "1000", "--cycles", "1", "--output-dir", tempfile.mkdtemp()])
+        finally:
+            m.run_history, m.run_scan = orig_h, orig_s
+        self.assertEqual(seen, {"history": 1000, "scan": 150})
+
+
 # ---------------------------------------------------------------- safety
 FORBIDDEN = re.compile(r"(^|_)(buy|sell|place_order|open_position|execute_order|recovery|martingale|"
                        r"stake_escalat\w*|buy_blitz|buy_digital)($|_)", re.I)
@@ -1474,7 +1668,9 @@ class CliTests(unittest.TestCase):
         code = m.main(["--mode", "offline", "--csv", str(tmp / "c.csv"), "--output-dir", str(tmp / "out")])
         self.assertEqual(code, 0)
         self.assertTrue((tmp / "out" / "trend_rider_simulated_ledger.csv").exists())
-        self.assertTrue(json.loads((tmp / "out" / "offline_summary.json").read_text())["trades"] >= 1)
+        summary = json.loads((tmp / "out" / "offline_summary.json").read_text())
+        self.assertGreaterEqual(summary["primary"]["trades"], 1)
+        self.assertEqual(summary["evaluations"], 600 - 3 - (m.MIN_CONTIGUOUS_CANDLES - 1))
 
     def test_offline_bad_csv_fails_closed(self):
         tmp = Path(tmp_dir := tempfile.mkdtemp())
