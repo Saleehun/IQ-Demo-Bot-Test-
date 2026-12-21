@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "history = download recent candles for ALL pairs and replay the rules (fast); scan = live minute-by-minute; poll = one pair; inspect = record myiq API; account = read-only account shape check; offline = replay data/candles.csv"
+        description: "history = download recent candles for ALL pairs and replay the rules (fast); scan = live minute-by-minute; poll = one pair; inspect = record myiq API; account = read-only account shape check; demo-check / demo-test / demo-trade = DEMO account only (need the confirmation field); offline = replay data/candles.csv"
         required: true
         default: "history"
         type: choice
-        options: [history, scan, poll, inspect, account, offline]
+        options: [history, scan, poll, inspect, account, demo-check, demo-test, demo-trade, offline]
       pair:
         description: "OTC pair (used by poll mode only; scan checks every open OTC forex pair)"
         required: true
@@ -24,6 +24,16 @@ on:
         description: "Candles per pair for history mode (100-1000); poll and scan always use 150"
         required: true
         default: "1000"
+        type: string
+      confirm_demo_only:
+        description: "Demo modes only: type YES-DEMO-ONLY. Leave empty for every other mode."
+        required: false
+        default: ""
+        type: string
+      max_orders:
+        description: "demo-trade: demo orders per run (1-5)"
+        required: true
+        default: "1"
         type: string
       catalogue:
         description: "Instrument type for the catalogue lookup"
@@ -73,6 +83,8 @@ jobs:
             --pair "${{ inputs.pair }}" \
             --cycles "${{ inputs.cycles }}" \
             --limit "${{ inputs.limit }}" \
+            --confirm-demo-only "${{ inputs.confirm_demo_only }}" \
+            --max-orders "${{ inputs.max_orders }}" \
             --catalogue "${{ inputs.catalogue }}"
 
       - name: Upload logs and evidence
