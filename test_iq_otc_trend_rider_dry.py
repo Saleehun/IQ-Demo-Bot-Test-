@@ -39,8 +39,8 @@ def gen_rows(seed, drift, n=160, start=T0, key="from_time"):
     return out
 
 
-CALL_CASE = (0, 0.00004, 141)     # seed, drift, index of the candle that fires a CALL (found by search)
-PUT_CASE = (13, -0.00004, 147)    # same for PUT
+CALL_CASE = (0, 0.00004, 165)     # seed, drift, index of the candle that fires a CALL (found by search)
+PUT_CASE = (22, -0.00004, 148)    # same for PUT
 CALL_N = CALL_CASE[2] + 1
 
 
@@ -102,16 +102,16 @@ def ref_adx(h, l, c, n=14):
 
 
 def snap(**kw):
-    base = dict(ts=T0, open=10.0, high=10.23, low=9.5, close=10.2, ema20=10.1, ema50=10.0, rsi14=60.0,
+    base = dict(ts=T0, open=10.0, high=10.23, low=9.5, close=10.2, ema20=10.1, ema50=9.8, rsi14=60.0,
                 adx_hist=(20.0, 21.0, 22.0, 23.0), plus_di=30.0, minus_di=10.0,
-                ema20_prev=10.05, ema50_prev=9.99, atr14=0.4, chop_crosses=0)
+                ema20_prev=10.05, ema50_prev=9.79, atr14=0.4, chop_crosses=0)
     base.update(kw)
     return m.Snapshot(**base)
 
 
 def put_snap(**kw):
-    base = dict(open=10.2, high=10.7, low=9.97, close=10.0, ema20=10.1, ema50=10.3, rsi14=40.0,
-                plus_di=10.0, minus_di=30.0, ema20_prev=10.15, ema50_prev=10.31)
+    base = dict(open=10.2, high=10.7, low=9.97, close=10.0, ema20=10.1, ema50=10.4, rsi14=40.0,
+                plus_di=10.0, minus_di=30.0, ema20_prev=10.15, ema50_prev=10.41)
     base.update(kw)
     return snap(**base)
 
@@ -449,7 +449,7 @@ class StrategyTests(unittest.TestCase):
 
     def test_wrong_trend_rejected(self):
         # EMAs say uptrend (and point up) but RSI/DI/candle are the PUT setup -> not a signal
-        up_trend = dict(ema20=10.4, ema50=10.3, ema20_prev=10.35, ema50_prev=10.29)
+        up_trend = dict(ema20=10.6, ema50=10.3, ema20_prev=10.55, ema50_prev=10.29)
         self.assertEqual(m.decide(put_snap(**up_trend)).reason, "RSI_OUT_OF_RANGE")
         self.assertEqual(m.decide(snap(ema20=10.0, ema50=10.0)).reason, "NO_TREND")
 
@@ -503,6 +503,50 @@ class StrategyTests(unittest.TestCase):
         rows = call_rows()
         res = m.process_cycle(rows, now_after(rows), "EURUSD_OTC", m.PairState())
         self.assertEqual(res.signal.adx_above_preferred_25, res.signal.adx14 > 25)
+
+    def test_trend_strength_confirmation(self):
+        # |EMA20-EMA50| must be at least 0.5 x ATR14 (0.2 here)
+        self.assertEqual(m.decide(snap(ema20=10.1, ema50=9.95, ema50_prev=9.94)).reason, "TREND_TOO_WEAK")   # gap .15
+        self.assertEqual(m.decide(snap(ema20=10.1, ema50=9.85, ema50_prev=9.84)).direction, "CALL")          # gap .25
+        self.assertEqual(m.decide(put_snap(ema20=10.1, ema50=10.25, ema50_prev=10.26)).reason, "TREND_TOO_WEAK")
+        old = m.REQUIRE_TREND_STRENGTH
+        m.REQUIRE_TREND_STRENGTH = False
+        try:
+            self.assertEqual(m.decide(snap(ema20=10.1, ema50=10.0, ema50_prev=9.99)).direction, "CALL")
+        finally:
+            m.REQUIRE_TREND_STRENGTH = old
+
+    def test_follow_through_confirmation(self):
+        cs = [m.Candle(T0 + 60 * k, 10, 10.1, 9.9, 10) for k in range(60)]
+        hammer = m.Candle(T0 + 60 * 58, 10.0, 10.23, 9.5, 10.2)
+        ind = {"ema20": [10.1] * 60, "ema50": [9.8] * 60, "rsi14": [60.0] * 60, "plus_di": [30.0] * 60,
+               "minus_di": [10.0] * 60, "adx14": [20.0 + 0.5 * k for k in range(60)], "atr14": [0.4] * 60}
+        ind["ema20"] = [10.1 + 0.01 * (k - 58) for k in range(60)]      # rising; 10.10 at the hammer
+        ind["ema50"] = [9.8 + 0.01 * (k - 58) for k in range(60)]       # rising; gap 0.30 >= 0.5 x ATR
+        def case(conf):
+            c = list(cs)
+            c[58], c[59] = hammer, conf
+            return m.evaluate(c, ind, 59)[0]
+        good = m.Candle(T0 + 60 * 59, 10.2, 10.35, 10.19, 10.3)          # green, closes above the hammer's close
+        self.assertEqual(case(good).direction, "CALL")
+        red = m.Candle(T0 + 60 * 59, 10.2, 10.22, 10.0, 10.05)
+        self.assertEqual(case(red).reason, "NO_FOLLOW_THROUGH")
+        weak = m.Candle(T0 + 60 * 59, 10.1, 10.25, 10.05, 10.15)         # green but closes below the hammer's close (10.2)
+        self.assertEqual(case(weak).reason, "NO_FOLLOW_THROUGH")
+        old = m.REQUIRE_FOLLOW_THROUGH
+        m.REQUIRE_FOLLOW_THROUGH = False
+        try:
+            self.assertEqual(m.evaluate(cs, ind, 59)[1].ts, cs[59].ts)    # off: the evaluated candle is the hammer itself
+        finally:
+            m.REQUIRE_FOLLOW_THROUGH = old
+
+    def test_follow_through_snapshot_is_the_hammer_candle(self):
+        rows = call_rows()
+        cs = m.normalize_candles(rows)
+        ind = m.compute_indicators(cs)
+        d, sn = m.evaluate(cs, ind, len(cs) - 1)
+        self.assertEqual(d.direction, "CALL")
+        self.assertEqual(sn.ts, cs[-2].ts)
 
     def test_adx_rising_switch(self):
         flat = snap(adx_hist=(25.0, 24.0, 23.0, 22.0))
@@ -589,7 +633,7 @@ class StrategyTests(unittest.TestCase):
 
     def test_end_to_end_call_and_put_through_pipeline(self):
         for (seed, drift, idx), want in ((CALL_CASE, "CALL"), (PUT_CASE, "PUT")):
-            rows = gen_rows(seed, drift)[:idx + 1]
+            rows = gen_rows(seed, drift, n=idx + 1)
             res = m.process_cycle(rows, now_after(rows), "EURUSD_OTC", m.PairState())
             self.assertEqual(res.status, "SIGNAL", res.reason)
             self.assertEqual(res.signal.direction, want)
@@ -597,7 +641,15 @@ class StrategyTests(unittest.TestCase):
             h, l, c = ([r[k] for r in rows] for k in ("high", "low", "close"))
             pdi, mdi, adx = ref_adx(h, l, c)
             ref_r = ref_rsi(c)
-            i = len(rows) - 1
+            last = len(rows) - 1
+            i = last - 1 if m.REQUIRE_FOLLOW_THROUGH else last      # the hammer candle
+            conf, ham = rows[last], rows[i]
+            if m.REQUIRE_FOLLOW_THROUGH:                              # the confirmation candle agrees
+                if want == "CALL":
+                    self.assertTrue(conf["close"] > conf["open"] and conf["close"] > ham["close"])
+                else:
+                    self.assertTrue(conf["close"] < conf["open"] and conf["close"] < ham["close"])
+            self.assertEqual(res.signal.candle_open_utc, m.iso_utc(conf["from_time"]))
             self.assertGreaterEqual(adx[i], 20)
             self.assertAlmostEqual(res.signal.adx14, adx[i], places=6)
             self.assertAlmostEqual(res.signal.rsi14, ref_r[i], places=6)
@@ -1347,6 +1399,81 @@ class HistoryModeTests(unittest.TestCase):
         self.assertEqual(seen, {"history": 1000, "scan": 150})
 
 
+
+class AccountCheckTests(unittest.TestCase):
+    class Bal:
+        def __init__(self, type_, id_, amount, **extra):
+            self.type, self.id, self.amount = type_, id_, amount
+            self.__dict__.update(extra)
+
+    class FakeAcct:
+        def __init__(self, balances, fail=False):
+            self.balances, self.fail = balances, fail
+            self.order_calls = 0
+            self.switch_calls = 0
+            self.started = self.closed = 0
+            self.active_balance_id = 111
+
+        async def start(self):
+            self.started += 1
+
+        async def close(self):
+            self.closed += 1
+
+        async def get_balances(self):
+            if self.fail:
+                raise ConnectionResetError("ws closed")
+            return self.balances
+
+        async def change_balance(self, _id):
+            self.switch_calls += 1
+
+        def buy_blitz(self, *a, **k):
+            self.order_calls += 1
+
+    def run_it(self, fake):
+        tmp = Path(tempfile.mkdtemp())
+        args = SimpleNamespace(output_dir=tmp)
+        with self.assertLogs("iq_otc_trend_rider", level="INFO") as cm:
+            code = asyncio.run(m.run_account(args, client_factory=lambda: m.ReadOnlyIQ(fake)))
+        return code, json.loads((tmp / "account_overview.json").read_text()), "\n".join(cm.output)
+
+    def test_overview_lists_types_but_never_amounts_or_ids(self):
+        fake = self.FakeAcct([self.Bal(1, 987654321, 12345.67, currency="USD"),
+                              self.Bal(4, 123456789, 54321.99, selected=True)])
+        code, report, logs = self.run_it(fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["overview"]["balance_count"], 2)
+        self.assertEqual(sorted(b["type"] for b in report["overview"]["balances"]), [1, 4])
+        blob = json.dumps(report) + logs
+        for secret in ("987654321", "123456789", "12345.67", "54321.99"):
+            self.assertNotIn(secret, blob)
+        self.assertIn("selected", blob)                      # boolean flags are reported, values are not secrets
+        self.assertIn("active_balance_id", blob)             # member NAMES that mention balance are reported
+        self.assertNotIn("111", report["overview"]["client_members_mentioning_balance"].__repr__())
+
+    def test_account_check_never_switches_balance_or_orders(self):
+        fake = self.FakeAcct([self.Bal(4, 1, 1.0)])
+        self.run_it(fake)
+        self.assertEqual((fake.order_calls, fake.switch_calls, fake.started, fake.closed), (0, 0, 1, 1))
+
+    def test_account_check_failure_is_visible(self):
+        code, report, logs = self.run_it(self.FakeAcct([], fail=True))
+        self.assertEqual(code, 1)
+        self.assertIn("ACCOUNT_CHECK_FAIL", logs)
+        self.assertIn("ConnectionResetError", report["error"])
+
+    def test_facade_still_hides_order_and_switch_methods(self):
+        facade = m.ReadOnlyIQ(self.FakeAcct([]))
+        for name in ("buy_blitz", "change_balance", "get_balances"):
+            with self.assertRaises(AttributeError):
+                getattr(facade, name)
+
+    def test_inspect_report_has_signature_table_when_library_present(self):
+        rep = m.inspect_api()
+        self.assertTrue("Balance_fields" in rep or "import_error" in rep)   # library may be absent offline
+
+
 # ---------------------------------------------------------------- safety
 FORBIDDEN = re.compile(r"(^|_)(buy|sell|place_order|open_position|execute_order|recovery|martingale|"
                        r"stake_escalat\w*|buy_blitz|buy_digital)($|_)", re.I)
@@ -1381,8 +1508,8 @@ class SafetyTests(unittest.TestCase):
                 arg = node.args[1] if len(node.args) > 1 else None
                 self.assertTrue(isinstance(arg, ast.Constant) and arg.value in
                                 ("close", "model_dump", "dict", "_asdict", "get_all_actives_status",
-                                 "get_actives", "IQOption", "Candle", "model_fields", "__annotations__",
-                                 "annotation") or isinstance(arg, ast.Name),
+                                 "get_actives", "IQOption", "Candle", "Balance", "type", "model_fields",
+                                 "__annotations__", "annotation") or isinstance(arg, ast.Name),
                                 f"unexpected getattr at line {node.lineno}")
 
     def test_no_spikefade_reference(self):
