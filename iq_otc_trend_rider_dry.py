@@ -15,6 +15,7 @@ Modes
   offline  run the strategy over a local candle CSV (simulated proxy ledger).
   poll     read-only live candle polling of ONE pair, DRY signals only, no orders.
   scan     read-only live scan of EVERY open OTC forex pair in the catalogue, DRY signals only.
+  account  read-only check of the account's balance TYPES and library fields (no amounts, no ids, no orders).
   history  read-only download of up to 1000 recent M1 candles per open OTC forex pair, then an instant
            replay of the rules over them (hundreds of evaluations per pair, no waiting).
 
@@ -61,6 +62,9 @@ RSI_DEAD_ZONE = 2.0               # "no trade: RSI around 50" = |RSI - 50| < 2
 PULLBACK_ATR_MULT = 0.5           # pullback: candle reaches within 0.5 x ATR14 of EMA20 ...
 CHOP_LOOKBACK = 10                # "candles crossing EMA20 repeatedly": closes changing side
 CHOP_MAX_CROSSES = 2              # of EMA20 within the last 10 candles; more than 2 = choppy
+REQUIRE_TREND_STRENGTH = True     # extra confirmation A: EMA20/EMA50 must be clearly apart
+TREND_GAP_ATR_MULT = 0.5          # |EMA20 - EMA50| >= 0.5 x ATR14
+REQUIRE_FOLLOW_THROUGH = True     # extra confirmation C: the candle AFTER the hammer must confirm
 SETTLE_HORIZONS = (1, 2, 3)       # forward ledger also scores 1, 2 and 3 minute expiries
 
 # Rejection candle = HAMMER shape (user definition: "small body, long wick").
@@ -783,6 +787,8 @@ def decide(s: Snapshot) -> Decision:
         (s.ema20 < s.ema20_prev and s.ema50 < s.ema50_prev)
     if not slopes_ok:
         return Decision(None, "EMA_NOT_POINTING")
+    if REQUIRE_TREND_STRENGTH and abs(s.ema20 - s.ema50) < TREND_GAP_ATR_MULT * s.atr14:
+        return Decision(None, "TREND_TOO_WEAK")
     if s.adx_hist[-1] < ADX_MIN:
         return Decision(None, "ADX_BELOW_20")
     if REQUIRE_ADX_RISING:
@@ -820,6 +826,28 @@ def snapshot_at(candles: list, ind: dict, i: int) -> Snapshot:
                     ind["ema20"][i], ind["ema50"][i], ind["rsi14"][i],
                     hist, ind["plus_di"][i], ind["minus_di"][i],
                     e20p, e50p, ind["atr14"][i], ema20_crosses(candles, ind["ema20"], i))
+
+
+def evaluate(candles: list, ind: dict, i: int) -> tuple:
+    """Decision for a signal on candle i. Returns (Decision, Snapshot used).
+
+    Without follow-through the hammer IS candle i. With REQUIRE_FOLLOW_THROUGH the hammer is candle
+    i-1 and candle i must confirm it (green and closing above the hammer's close for CALL; red and
+    closing below it for PUT); entry is then at the open of candle i+1.
+    """
+    if not REQUIRE_FOLLOW_THROUGH:
+        snap = snapshot_at(candles, ind, i)
+        return decide(snap), snap
+    snap = snapshot_at(candles, ind, i - 1)
+    d = decide(snap)
+    if d.direction is None:
+        return d, snap
+    hammer, c = candles[i - 1], candles[i]
+    confirmed = (c.close > c.open and c.close > hammer.close) if d.direction == "CALL" else \
+        (c.close < c.open and c.close < hammer.close)
+    if not confirmed:
+        return Decision(None, "NO_FOLLOW_THROUGH"), snap
+    return d, snap
 
 
 def make_signal(pair: str, candle: Candle, s: Snapshot, direction: str,
@@ -871,8 +899,7 @@ def process_cycle(raw: Any, now: float, pair: str, state: PairState,
         if last.ts == state.last_ts:
             return CycleResult("DUPLICATE_SUPPRESSED", "SAME_CANDLE", None, info)
     ind = compute_indicators(run)
-    snap = snapshot_at(run, ind, len(run) - 1)
-    decision = decide(snap)
+    decision, snap = evaluate(run, ind, len(run) - 1)
     state.last_ts = last.ts
     if decision.direction is None:
         return CycleResult("NO_SIGNAL", decision.reason, None, info)
@@ -930,7 +957,7 @@ def run_backtest(candles: list, pair: str = "OFFLINE", min_history: int = MIN_CO
         ind = compute_indicators(run)
         active_until = 0.0
         for i in range(min_history - 1, len(run) - EXPIRY_CANDLES):
-            decision = decide(snapshot_at(run, ind, i))
+            decision, _ = evaluate(run, ind, i)
             if decision.direction is None:
                 continue
             c = run[i]
@@ -1003,7 +1030,7 @@ def replay_pairs(candles_by_pair: dict, min_history: int = MIN_CONTIGUOUS_CANDLE
             ind = compute_indicators(run)
             active_until = 0.0
             for i in range(min_history - 1, len(run) - horizon):
-                decision = decide(snapshot_at(run, ind, i))
+                decision, _ = evaluate(run, ind, i)
                 evaluated += 1
                 st["evaluated"] += 1
                 funnel[decision.reason] = funnel.get(decision.reason, 0) + 1
@@ -1117,6 +1144,26 @@ class ReadOnlyIQ:
                 errors.append(f"get_actives: {type(exc).__name__}")
         raise CatalogueError("No catalogue method succeeded: " + "; ".join(errors or ["none available"]))
 
+    async def account_overview(self) -> dict:
+        """Read-only shape of the account: which balance TYPES exist and which fields/flags the
+        library exposes. Never returns balance amounts or ids, and never switches balance."""
+        c = self._c
+        raw = await _await(c.get_balances(), CONNECT_TIMEOUT, "get_balances()")
+        balances = []
+        for b in list(raw):
+            try:
+                fields = record_mapping(b)
+            except Exception:
+                fields = {}
+            balances.append({
+                "type": getattr(b, "type", fields.get("type")),
+                "field_names": sorted(str(k) for k in fields),
+                "bool_flags": {str(k): v for k, v in fields.items() if isinstance(v, bool)}})
+        attrs = sorted(n for n in dir(c) if "balance" in n.lower() and not n.startswith("__"))
+        return {"balance_count": len(balances), "balances": balances,
+                "client_members_mentioning_balance": [
+                    {"name": n, "is_method": callable(getattr(c, n, None))} for n in attrs]}
+
     async def fetch_candles(self, active_id: int, total: int):
         return await _await(
             self._c.fetch_candles(active_id=active_id, duration=TIMEFRAME_SECONDS, total=total),
@@ -1198,6 +1245,15 @@ def inspect_api() -> dict:
         report["IQOption_signatures"] = sigs
         report["IQOption_public_method_names"] = sorted(
             n for n in dir(cls) if not n.startswith("_") and callable(getattr(cls, n, None)))
+        all_sigs = {}
+        for n in report["IQOption_public_method_names"]:
+            fn = getattr(cls, n, None)
+            try:
+                all_sigs[n] = {"signature": str(inspect.signature(fn)),
+                               "is_coroutine_function": inspect.iscoroutinefunction(fn)}
+            except (TypeError, ValueError) as exc:
+                all_sigs[n] = f"signature unavailable: {exc}"
+        report["IQOption_all_public_signatures"] = all_sigs
     helper = getattr(myiq, "get_all_actives_status", None)
     if helper is not None:
         try:
@@ -1207,6 +1263,21 @@ def inspect_api() -> dict:
             report["get_all_actives_status"] = f"signature unavailable: {exc}"
     else:
         report["get_all_actives_status"] = "MISSING"
+    balance_cls = None
+    for modname in ("myiq", "myiq.models", "myiq.models.base"):
+        try:
+            import importlib
+            balance_cls = getattr(importlib.import_module(modname), "Balance", None)
+        except Exception:
+            balance_cls = None
+        if balance_cls is not None:
+            break
+    if balance_cls is not None:
+        bf = getattr(balance_cls, "model_fields", None)
+        report["Balance_fields"] = ({k: str(getattr(v, "annotation", "?")) for k, v in bf.items()} if bf
+                                    else sorted(getattr(balance_cls, "__annotations__", {})))
+    else:
+        report["Balance_fields"] = "Balance class not found"
     candle = getattr(myiq, "Candle", None)
     if candle is not None:
         fields = getattr(candle, "model_fields", None)
@@ -1391,6 +1462,40 @@ async def run_poll(args: Any, client_factory: Optional[Callable[[], Any]] = None
 # --------------------------------------------------------------------------
 # Multi-pair scan (read-only, DRY signals only)
 # --------------------------------------------------------------------------
+async def run_account(args: Any, client_factory: Optional[Callable[[], Any]] = None) -> int:
+    """Log in (read-only) and record the SHAPE of the account: balance types and library fields.
+    No amounts, no ids, no switching of balance, no orders."""
+    email, password = os.getenv("IQ_EMAIL"), os.getenv("IQ_PASS")
+    secrets = (email, password)
+    if client_factory is None:
+        if not email or not password:
+            raise RuntimeError("IQ_EMAIL and IQ_PASS secrets are required for account mode")
+        client_factory = default_client_factory(email, password)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    client = client_factory()
+    report: dict = {"program_version": VERSION, "mode": "account", "order_count": 0}
+    code = 1
+    try:
+        try:
+            await client.start()
+            report["overview"] = await client.account_overview()
+            code = 0
+        except Exception as exc:  # noqa: BLE001
+            report["error"] = f"{type(exc).__name__}: {redact(str(exc), secrets)}"
+            LOG.error("ACCOUNT_CHECK_FAIL %s", report["error"])
+        else:
+            LOG.info("ACCOUNT_OVERVIEW %s", json.dumps(report["overview"], default=str))
+        return code
+    finally:
+        try:
+            await client.close()
+        except Exception as exc:
+            LOG.warning("CLIENT_CLOSE_FAIL %s", type(exc).__name__)
+        report["exit_code"] = code
+        (args.output_dir / "account_overview.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+        LOG.info("ACCOUNT CHECK COMPLETE order_count=0")
+
+
 async def run_history(args: Any, client_factory: Optional[Callable[[], Any]] = None,
                       clock: Callable[[], float] = time.time) -> int:
     """Download recent M1 candles for every open OTC forex pair (read-only), save them, and replay the rules."""
@@ -1743,7 +1848,7 @@ async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None
 # --------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="IQ OTC Trend Rider read-only DRY runner")
-    p.add_argument("--mode", choices=("inspect", "offline", "poll", "scan", "history"), default="offline")
+    p.add_argument("--mode", choices=("inspect", "offline", "poll", "scan", "history", "account"), default="offline")
     p.add_argument("--pair", choices=ALLOWED_PAIRS, default=os.getenv("IQ_OTC_PAIR") or "EURUSD_OTC")
     p.add_argument("--csv", type=Path, default=Path("data/candles.csv"))
     p.add_argument("--output-dir", type=Path, default=Path("logs"))
@@ -1813,6 +1918,8 @@ def main(argv: Optional[list] = None) -> int:
             return asyncio.run(run_scan(args))
         if args.mode == "history":
             return asyncio.run(run_history(args))
+        if args.mode == "account":
+            return asyncio.run(run_account(args))
         return asyncio.run(run_poll(args))
     except RuntimeError as exc:
         LOG.error("CONFIG_FAIL %s", exc)
