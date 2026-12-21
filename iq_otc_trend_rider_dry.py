@@ -2,19 +2,23 @@
 """IQ OTC Trend Rider - final consolidated READ-ONLY DRY implementation.
 
 SAFETY CONTRACT
-  * This program never places, modifies or closes orders (real or demo).
-  * The only broker calls reachable from this file are start(), close(),
-    catalogue lookup and fetch_candles(), through the ReadOnlyIQ allow-list
-    facade below. Any other attribute of the broker client raises
-    AttributeError, so an order method cannot be reached by accident.
-  * Stake/payout figures are used only in simulated arithmetic.
-  * No stake changes of any kind exist in this program.
+  * inspect / offline / poll / scan / history / account are READ-ONLY. They reach the broker only
+    through the ReadOnlyIQ allow-list facade (start, close, catalogue, fetch_candles, account shape);
+    any other attribute of the broker client raises AttributeError.
+  * The ONLY code that can send an order is DemoGateway.place_demo_order. It is used only by the three
+    explicit demo modes (demo-check places none; demo-test places one; demo-trade places a few), each of
+    which refuses to start without the typed confirmation phrase.
+  * place_demo_order refuses unless, at that moment, the client's active balance is verified to be the
+    PRACTICE (demo) balance. If that cannot be verified, nothing is sent. A real account can never be
+    used, by design and by test.
+  * Stake is fixed at STAKE (never changed, no Martingale); orders per run are capped (hard cap 5).
 
 Modes
   inspect  record the installed myiq API (signatures, Candle fields). No login.
   offline  run the strategy over a local candle CSV (simulated proxy ledger).
   poll     read-only live candle polling of ONE pair, DRY signals only, no orders.
   scan     read-only live scan of EVERY open OTC forex pair in the catalogue, DRY signals only.
+  demo-check / demo-test / demo-trade  DEMO-ACCOUNT ONLY (see safety contract); typed confirmation required.
   account  read-only check of the account's balance TYPES and library fields (no amounts, no ids, no orders).
   history  read-only download of up to 1000 recent M1 candles per open OTC forex pair, then an instant
            replay of the rules over them (hundreds of evaluations per pair, no waiting).
@@ -105,6 +109,16 @@ MAX_CYCLES = 330                    # ~5.5 h; GitHub-hosted jobs stop at 6 h
 SCAN_CATALOGUE_REFRESH_EVERY = 5    # re-read the catalogue every N cycles (pairs open/close)
 SCAN_CYCLE_BUDGET_SECONDS = 50.0    # stop fetching more pairs this cycle after this long
 NAN = float("nan")
+# Demo-order safety constants
+PRACTICE_BALANCE_TYPE = 4           # myiq README: 1 = real, 4 = practice
+DEMO_CONFIRM_PHRASE = "YES-DEMO-ONLY"
+DEMO_MODES = ("demo-check", "demo-test", "demo-trade")
+DEMO_HARD_CAP_ORDERS = 5            # no setting can exceed this per run
+DEMO_MAX_STAKE = STAKE              # the gateway refuses any other amount
+DEMO_DURATION_SECONDS = EXPIRY_SECONDS
+DEMO_SWITCH_POLLS = 50              # wait up to ~10 s for the switch to show
+DEMO_SWITCH_POLL_INTERVAL = 0.2
+DEMO_EVENT_NAMES = ("order-created", "position-changed")
 
 
 # --------------------------------------------------------------------------
@@ -140,6 +154,10 @@ class FrozenFeedError(DataError):
 
 class EmptyResponseError(DataError):
     category = "EMPTY"
+
+
+class DemoGuardError(RuntimeError):
+    category = "DEMO_GUARD"
 
 
 class CatalogueError(ValueError):
@@ -1170,6 +1188,108 @@ class ReadOnlyIQ:
             CANDLE_TIMEOUT, "fetch_candles()")
 
 
+_EVENT_DROP_KEYS = re.compile(r"(balance|user|ssid|token|email|password|session|cookie)", re.I)
+
+
+def redact_event(obj: Any, depth: int = 0) -> Any:
+    """Copy of a broker event with anything account-identifying removed (logs may be public)."""
+    if depth > 6:
+        return "<deep>"
+    if isinstance(obj, Mapping):
+        return {str(k): redact_event(v, depth + 1) for k, v in obj.items() if not _EVENT_DROP_KEYS.search(str(k))}
+    if isinstance(obj, (list, tuple)):
+        return [redact_event(v, depth + 1) for v in list(obj)[:20]]
+    if isinstance(obj, (str, int, float, bool)) or obj is None:
+        return obj
+    try:
+        return redact_event(record_mapping(obj), depth + 1)
+    except Exception:
+        return f"<{type(obj).__name__}>"
+
+
+class DemoGateway(ReadOnlyIQ):
+    """Read-only facade PLUS one guarded ability: send a demo order.
+
+    Everything order-related in this program lives in this class. The guard is fail-closed.
+    """
+    __slots__ = ("practice_id", "orders_sent", "max_orders", "events")
+
+    def __init__(self, client: Any, max_orders: int = 1):
+        ReadOnlyIQ.__init__(self, client)
+        cap = max(0, min(int(max_orders), DEMO_HARD_CAP_ORDERS))
+        for key, value in (("practice_id", None), ("orders_sent", 0), ("max_orders", cap), ("events", [])):
+            object.__setattr__(self, key, value)
+
+    def __setattr__(self, name: str, value: Any):
+        if name in ("practice_id", "orders_sent"):
+            object.__setattr__(self, name, value)
+        else:
+            raise AttributeError(f"DemoGateway does not allow setting {name!r}")
+
+    async def select_practice(self) -> dict:
+        """Switch to the practice balance and PROVE it is active. Raises DemoGuardError otherwise."""
+        c = self._c
+        raw = await _await(c.get_balances(), CONNECT_TIMEOUT, "get_balances()")
+        practice = [b for b in list(raw) if getattr(b, "type", None) == PRACTICE_BALANCE_TYPE]
+        if len(practice) != 1:
+            raise DemoGuardError(f"expected exactly one practice balance, found {len(practice)}")
+        pid = getattr(practice[0], "id", None)
+        if isinstance(pid, bool) or not isinstance(pid, int):
+            raise DemoGuardError("practice balance id is not an integer")
+        was_practice = getattr(c, "active_balance_id", None) == pid
+        if not was_practice:
+            await _await(c.change_balance(pid), CONNECT_TIMEOUT, "change_balance()")
+        for _ in range(DEMO_SWITCH_POLLS):
+            if getattr(c, "active_balance_id", None) == pid:
+                break
+            await asyncio.sleep(DEMO_SWITCH_POLL_INTERVAL)
+        else:
+            raise DemoGuardError("active balance did not become the practice balance; refusing to continue")
+        self.practice_id = pid
+        return {"practice_balance_found": True, "was_practice_before_switch": was_practice,
+                "practice_verified_active": True}
+
+    def verify_practice_active(self) -> None:
+        pid = self.practice_id
+        if pid is None:
+            raise DemoGuardError("practice balance was never selected")
+        if getattr(self._c, "active_balance_id", None) != pid:
+            raise DemoGuardError("active balance is NOT the practice balance; order refused")
+
+    def attach_event_capture(self) -> bool:
+        add = getattr(getattr(self._c, "dispatcher", None), "add_listener", None)
+        if not callable(add):
+            return False
+        for name in DEMO_EVENT_NAMES:
+            add(name, self._on_event)
+        return True
+
+    def _on_event(self, msg: Any) -> None:
+        if len(self.events) < 200:
+            self.events.append(redact_event(msg))
+
+    async def place_demo_order(self, active_id: int, direction: str, amount: float, duration: int) -> dict:
+        """The ONLY order-sending code in this program."""
+        if direction not in ("CALL", "PUT"):
+            raise DemoGuardError(f"unsupported direction {direction!r}")
+        if amount != DEMO_MAX_STAKE:
+            raise DemoGuardError(f"stake must be exactly {DEMO_MAX_STAKE}")
+        if duration != DEMO_DURATION_SECONDS:
+            raise DemoGuardError(f"duration must be exactly {DEMO_DURATION_SECONDS}s")
+        if isinstance(active_id, bool) or not isinstance(active_id, int) or active_id <= 0:
+            raise DemoGuardError("invalid active id")
+        if self.orders_sent >= self.max_orders:
+            raise DemoGuardError(f"order cap reached ({self.max_orders})")
+        self.verify_practice_active()
+        self.orders_sent = self.orders_sent + 1          # count BEFORE sending: a failed send still uses a slot
+        result = self._c.buy_blitz(active_id=active_id, direction=direction.lower(), amount=amount,
+                                   duration=duration)
+        if inspect.isawaitable(result):
+            result = await asyncio.wait_for(result, timeout=CANDLE_TIMEOUT)
+        self.verify_practice_active()                    # still practice after the call
+        return {"sent": True, "return_type": type(result).__name__, "orders_sent": self.orders_sent}
+
+
 async def _await(value: Any, timeout: float, label: str):
     if not inspect.isawaitable(value):
         raise TypeError(f"myiq {label} did not return an awaitable")
@@ -1496,6 +1616,141 @@ async def run_account(args: Any, client_factory: Optional[Callable[[], Any]] = N
         LOG.info("ACCOUNT CHECK COMPLETE order_count=0")
 
 
+def demo_client_factory(email: str, password: str, max_orders: int) -> Callable[[], DemoGateway]:
+    def factory() -> DemoGateway:
+        from myiq import IQOption  # type: ignore
+        return DemoGateway(IQOption(email, password), max_orders)
+    return factory
+
+
+def _demo_credentials(client_factory: Optional[Callable[[], Any]], max_orders: int) -> tuple:
+    email, password = os.getenv("IQ_EMAIL"), os.getenv("IQ_PASS")
+    if client_factory is None:
+        if not email or not password:
+            raise RuntimeError("IQ_EMAIL and IQ_PASS secrets are required for demo modes")
+        client_factory = demo_client_factory(email, password, max_orders)
+    return client_factory, (email, password)
+
+
+def _write_demo_files(out_dir: Path, summary: dict, gateway: Optional[Any], orders: list) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if gateway is not None:
+        (out_dir / "demo_events.json").write_text(json.dumps(gateway.events, indent=2, default=str), encoding="utf-8")
+    (out_dir / "demo_orders.json").write_text(json.dumps(orders, indent=2, default=str), encoding="utf-8")
+    (out_dir / "demo_summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+
+
+async def run_demo_check(args: Any, client_factory: Optional[Callable[[], Any]] = None) -> int:
+    """Switch to the practice balance and prove it. Places NO order."""
+    client_factory, secrets = _demo_credentials(client_factory, 0)
+    summary: dict = {"program_version": VERSION, "mode": "demo-check", "order_count": 0, "guard": None}
+    gateway = client_factory()
+    code = 1
+    try:
+        try:
+            await gateway.start()
+            summary["guard"] = await gateway.select_practice()
+            LOG.info("DEMO_GUARD_OK %s", json.dumps(summary["guard"]))
+            code = 0
+        except Exception as exc:  # noqa: BLE001
+            summary["error"] = f"{type(exc).__name__}: {redact(str(exc), secrets)}"
+            LOG.error("DEMO_GUARD_FAIL %s", summary["error"])
+        return code
+    finally:
+        try:
+            await gateway.close()
+        except Exception as exc:
+            LOG.warning("CLIENT_CLOSE_FAIL %s", type(exc).__name__)
+        summary["exit_code"] = code
+        _write_demo_files(args.output_dir, summary, None, [])
+        LOG.info("DEMO CHECK COMPLETE order_count=0")
+
+
+async def run_demo_test(args: Any, client_factory: Optional[Callable[[], Any]] = None,
+                        sleeper: Callable[[float], Any] = asyncio.sleep) -> int:
+    """Send ONE $1 demo test order on args.pair to learn how the broker reports orders."""
+    client_factory, secrets = _demo_credentials(client_factory, 1)
+    summary: dict = {"program_version": VERSION, "mode": "demo-test", "pair": args.pair, "order_count": 0,
+                     "guard": None, "order": None}
+    orders: list = []
+    gateway = client_factory()
+    code = 1
+    try:
+        try:
+            await gateway.start()
+            summary["guard"] = await gateway.select_practice()
+            LOG.info("DEMO_GUARD_OK %s", json.dumps(summary["guard"]))
+            summary["events_attached"] = gateway.attach_event_capture()
+            info = resolve_otc_instrument(await gateway.catalogue(args.catalogue), args.pair)
+            result = await gateway.place_demo_order(info["active_id"], "CALL", STAKE, DEMO_DURATION_SECONDS)
+            summary["order_count"] = gateway.orders_sent
+            orders.append({"pair": args.pair, "direction": "CALL", "kind": "plumbing test, not a strategy signal",
+                           "result": result})
+            LOG.info("DEMO_ORDER_SENT pair=%s direction=CALL stake=%s duration=%ss (plumbing test)",
+                     args.pair, STAKE, DEMO_DURATION_SECONDS)
+            await sleeper(DEMO_DURATION_SECONDS + 25)
+            summary["events_captured"] = len(gateway.events)
+            LOG.info("DEMO_EVENTS captured=%d", len(gateway.events))
+            code = 0
+        except Exception as exc:  # noqa: BLE001
+            summary["error"] = f"{type(exc).__name__}: {redact(str(exc), secrets)}"
+            LOG.error("DEMO_TEST_FAIL %s", summary["error"])
+        return code
+    finally:
+        try:
+            await gateway.close()
+        except Exception as exc:
+            LOG.warning("CLIENT_CLOSE_FAIL %s", type(exc).__name__)
+        summary["exit_code"] = code
+        _write_demo_files(args.output_dir, summary, gateway, orders)
+        LOG.info("DEMO TEST COMPLETE order_count=%s", summary["order_count"])
+
+
+async def run_demo_trade(args: Any, client_factory: Optional[Callable[[], Any]] = None,
+                         clock: Callable[[], float] = time.time,
+                         sleeper: Callable[[float], Any] = asyncio.sleep) -> int:
+    """Scan every open OTC forex pair exactly like `scan`, and send a $1 DEMO order for each signal,
+    up to args.max_orders per run."""
+    client_factory, secrets = _demo_credentials(client_factory, args.max_orders)
+    orders: list = []
+    last_by_pair: dict = {}
+    holder: dict = {}
+
+    async def after_connect(gw: Any) -> None:
+        await gw.select_practice()
+        gw.attach_event_capture()
+        holder["gw"] = gw
+        LOG.info("DEMO_GUARD_OK practice balance verified active")
+
+    async def _demo_signal_hook(gw: Any, sig: Signal, active_id: int) -> None:
+        now = clock()
+        last = last_by_pair.get(sig.pair)
+        if last is not None and now - last < DEMO_DURATION_SECONDS + 30:
+            LOG.info("DEMO_ORDER_SKIPPED pair=%s reason=previous order still open", sig.pair)
+            return
+        result = await gw.place_demo_order(active_id, sig.direction, STAKE, DEMO_DURATION_SECONDS)
+        last_by_pair[sig.pair] = now
+        orders.append({"pair": sig.pair, "direction": sig.direction, "signal_candle_open_utc": sig.candle_open_utc,
+                       "signal_delay_s": sig.signal_delay_s, "sent_at_epoch": now, "result": result})
+        LOG.info("DEMO_ORDER_SENT pair=%s direction=%s stake=%s duration=%ss signal_candle=%s",
+                 sig.pair, sig.direction, STAKE, DEMO_DURATION_SECONDS, sig.candle_open_utc)
+
+    async def on_finish(gw: Any) -> None:
+        if orders:
+            LOG.info("DEMO_WAITING_FOR_RESULTS %ss", DEMO_DURATION_SECONDS + 25)
+            await sleeper(DEMO_DURATION_SECONDS + 25)
+
+    try:
+        return await run_scan(args, client_factory=client_factory, clock=clock, sleeper=sleeper,
+                              after_connect=after_connect, on_signal=_demo_signal_hook, on_finish=on_finish)
+    finally:
+        gw = holder.get("gw")
+        _write_demo_files(args.output_dir, {"program_version": VERSION, "mode": "demo-trade",
+                                            "order_count": len(orders), "max_orders": args.max_orders},
+                          gw, orders)
+        LOG.info("DEMO TRADE COMPLETE demo_orders_sent=%d", len(orders))
+
+
 async def run_history(args: Any, client_factory: Optional[Callable[[], Any]] = None,
                       clock: Callable[[], float] = time.time) -> int:
     """Download recent M1 candles for every open OTC forex pair (read-only), save them, and replay the rules."""
@@ -1659,7 +1914,10 @@ def _settle_pending(pending: list, ledger: list, pair: str, raw: Any, now: float
 
 async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None,
                    clock: Callable[[], float] = time.time,
-                   sleeper: Callable[[float], Any] = asyncio.sleep) -> int:
+                   sleeper: Callable[[float], Any] = asyncio.sleep,
+                   after_connect: Optional[Callable[[Any], Any]] = None,
+                   on_signal: Optional[Callable[..., Any]] = None,
+                   on_finish: Optional[Callable[[Any], Any]] = None) -> int:
     """Scan every open OTC forex pair each minute. One pair failing never stops the others."""
     email, password = os.getenv("IQ_EMAIL"), os.getenv("IQ_PASS")
     secrets = (email, password)
@@ -1706,6 +1964,8 @@ async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None
             client = None
             raise ConnectionError(f"AUTH_OR_CONNECT_FAIL {type(exc).__name__}: {redact(str(exc), secrets)}") from exc
         LOG.info("CONNECTED websocket/auth ok (credentials not logged)")
+        if after_connect is not None:
+            await after_connect(client)
         await refresh()
 
     async def disconnect() -> None:
@@ -1725,6 +1985,10 @@ async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None
         except ConnectionError as exc:
             LOG.error("%s", exc)
             summary["aborted"] = "AUTH_OR_CONNECT_FAIL"
+            return 1
+        except DemoGuardError as exc:
+            LOG.error("DEMO_GUARD_FAIL %s", exc)
+            summary["aborted"] = "DEMO_GUARD_FAIL"
             return 1
         except Exception as exc:  # noqa: BLE001
             LOG.error("CATALOGUE_FAIL detail=%s: %s", type(exc).__name__, redact(str(exc), secrets))
@@ -1789,6 +2053,12 @@ async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None
                     LOG.info("DRY_SIGNAL pair=%s direction=%s candle=%s NO_ORDER_PLACED",
                              sig.pair, sig.direction, sig.candle_open_utc)
                     signal_rows.append(asdict(sig))
+                    if on_signal is not None:
+                        try:
+                            await on_signal(client, sig, active_id)
+                        except Exception as exc:  # noqa: BLE001  (an order problem never stops the scan)
+                            LOG.error("DEMO_ORDER_FAIL pair=%s detail=%s: %s", pair, type(exc).__name__,
+                                      redact(str(exc), secrets))
                 elif result.status == "DUPLICATE_SUPPRESSED":
                     st["duplicates"] += 1
                 elif result.status == "ACTIVE_SIGNAL_BLOCK":
@@ -1824,6 +2094,11 @@ async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None
                     break
             if cycle < args.cycles:
                 await sleeper(seconds_until_next_poll(clock(), args.poll_offset))
+        if on_finish is not None and client is not None:
+            try:
+                await on_finish(client)
+            except Exception as exc:  # noqa: BLE001
+                LOG.error("ON_FINISH_FAIL %s: %s", type(exc).__name__, redact(str(exc), secrets))
         exit_code = 0 if (summary["cycles_ok"] >= 1 and summary["aborted"] is None) else 1
         return exit_code
     finally:
@@ -1848,7 +2123,7 @@ async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None
 # --------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="IQ OTC Trend Rider read-only DRY runner")
-    p.add_argument("--mode", choices=("inspect", "offline", "poll", "scan", "history", "account"), default="offline")
+    p.add_argument("--mode", choices=("inspect", "offline", "poll", "scan", "history", "account") + DEMO_MODES, default="offline")
     p.add_argument("--pair", choices=ALLOWED_PAIRS, default=os.getenv("IQ_OTC_PAIR") or "EURUSD_OTC")
     p.add_argument("--csv", type=Path, default=Path("data/candles.csv"))
     p.add_argument("--output-dir", type=Path, default=Path("logs"))
@@ -1859,6 +2134,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="candles per fetch (history default 1000; poll/scan use at most 150)")
     p.add_argument("--poll-offset", type=float, default=5.0,
                    help="seconds after each minute boundary at which to poll")
+    p.add_argument("--confirm-demo-only", default="",
+                   help=f"demo modes only: must equal {DEMO_CONFIRM_PHRASE}")
+    p.add_argument("--max-orders", type=int, default=1, help="demo-trade: demo orders per run (1..5)")
     p.add_argument("--max-runtime", type=float, default=None,
                    help="seconds before a safe stop; default = cycles x 60 + 900")
     return p
@@ -1869,62 +2147,9 @@ def main(argv: Optional[list] = None) -> int:
     args = parser.parse_args(argv)
     if not 1 <= args.cycles <= MAX_CYCLES:
         parser.error(f"--cycles must be 1..{MAX_CYCLES}")
-    if args.max_runtime is None:
-        args.max_runtime = args.cycles * TIMEFRAME_SECONDS + 900.0
-    if args.max_runtime <= 0:
-        parser.error("--max-runtime must be positive")
-    if args.limit is None:
-        args.limit = 1000 if args.mode == "history" else 150
-    if not MIN_CONTIGUOUS_CANDLES <= args.limit <= 1000:
-        parser.error(f"--limit must be {MIN_CONTIGUOUS_CANDLES}..1000")
-    if args.mode in ("poll", "scan") and args.limit > 150:
-        args.limit = 150      # live modes never need more; keeps each pass fast
-    if not 1 <= args.poll_offset <= 30:
-        parser.error("--poll-offset must be 1..30")
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    handlers = [logging.StreamHandler(sys.stdout),
-                logging.FileHandler(args.output_dir / "trend_rider.log", encoding="utf-8")]
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
-                        handlers=handlers, force=True)
-    LOG.info("START version=%s mode=%s READ_ONLY_DRY", VERSION, args.mode)
-
-    if args.mode == "inspect":
-        report = inspect_api()
-        (args.output_dir / "api_inspection.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
-        LOG.info("API_INSPECTION %s", json.dumps(report, default=str))
-        return 0
-
-    if args.mode == "offline":
-        if not args.csv.exists():
-            LOG.warning("OFFLINE_SKIPPED: %s not found", args.csv)
-            return 0
-        by_pair, skipped = group_candle_rows(read_candle_csv(args.csv), args.pair)
-        for pair, why in skipped.items():
-            LOG.error("OFFLINE_PAIR_SKIPPED pair=%s %s", pair, why)
-        if not by_pair:
-            LOG.error("MALFORMED no usable candle data in %s", args.csv)
-            return 1
-        result = replay_pairs(by_pair)
-        records = result.pop("_records")
-        write_csv(args.output_dir / "trend_rider_simulated_ledger.csv", records, FORWARD_LEDGER_FIELDS)
-        result["skipped_pairs"] = skipped
-        (args.output_dir / "offline_summary.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
-        LOG.warning("Offline ledger holds candle-proxy outcomes, not broker trades")
-        LOG.info("OFFLINE_SUMMARY %s", json.dumps({k: v for k, v in result.items() if k != "per_pair"}, default=str))
-        return 0
-
-    try:
-        if args.mode == "scan":
-            return asyncio.run(run_scan(args))
-        if args.mode == "history":
-            return asyncio.run(run_history(args))
-        if args.mode == "account":
-            return asyncio.run(run_account(args))
-        return asyncio.run(run_poll(args))
-    except RuntimeError as exc:
-        LOG.error("CONFIG_FAIL %s", exc)
-        return 2
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    if args.mode in DEMO_MODES:
+        if args.confirm_demo_only != DEMO_CONFIRM_PHRASE:
+            parser.error(f"demo modes need --confirm-demo-only {DEMO_CONFIRM_PHRASE} (nothing was started)")
+        if not 1 <= args.max_orders <= DEMO_HARD_CAP_ORDERS:
+            parser.error(f"--max-orders must be 1..{DEMO_HARD_CAP_ORDERS}")
+    if args.max_r
