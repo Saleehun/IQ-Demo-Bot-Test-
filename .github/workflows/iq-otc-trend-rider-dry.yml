@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "history = download recent candles for ALL pairs and replay the rules (fast); scan = live minute-by-minute; poll = one pair; inspect = record myiq API; offline = replay data/candles.csv"
+        description: "history = download recent candles for ALL pairs and replay the rules (fast); scan = live minute-by-minute; poll = one pair; inspect = record myiq API; account = read-only account shape check; offline = replay data/candles.csv"
         required: true
         default: "history"
         type: choice
-        options: [history, scan, poll, inspect, offline]
+        options: [history, scan, poll, inspect, account, offline]
       pair:
         description: "OTC pair (used by poll mode only; scan checks every open OTC forex pair)"
         required: true
