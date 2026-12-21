@@ -1474,15 +1474,292 @@ class AccountCheckTests(unittest.TestCase):
         self.assertTrue("Balance_fields" in rep or "import_error" in rep)   # library may be absent offline
 
 
+
+# ---------------------------------------------------------------- demo gateway (fake broker only)
+class DBal:
+    def __init__(self, type_, id_, amount=0.0):
+        self.type, self.id, self.amount, self.currency = type_, id_, amount, "USD"
+
+
+class FakeDispatcher:
+    def __init__(self):
+        self.handlers = {}
+
+    def add_listener(self, name, fn):
+        self.handlers.setdefault(name, []).append(fn)
+
+    def emit(self, name, msg):
+        for fn in self.handlers.get(name, []):
+            fn(msg)
+
+
+class FakeDemoClient:
+    REAL, PRACTICE = 111, 222
+
+    def __init__(self, balances=None, active=None, switch_works=True, catalogue=None, handlers=None):
+        self.balances = balances if balances is not None else [DBal(1, self.REAL), DBal(4, self.PRACTICE)]
+        self.active_balance_id = self.REAL if active is None else active
+        self.switch_works = switch_works
+        self.dispatcher = FakeDispatcher()
+        self.orders, self.switches = [], []
+        self.catalogue_data = catalogue or {76: {"ticker": "EURUSD-OTC", "is_open": True}}
+        self.handlers = handlers or {}
+        self.fetched = []
+        self.started = self.closed = 0
+
+    async def start(self): self.started += 1
+    async def close(self): self.closed += 1
+    async def get_balances(self): return self.balances
+    async def get_actives(self, kind): return self.catalogue_data
+
+    async def change_balance(self, balance_id):
+        self.switches.append(balance_id)
+        if self.switch_works:
+            self.active_balance_id = balance_id
+
+    async def buy_blitz(self, active_id, direction, amount, duration):
+        self.orders.append({"active_id": active_id, "direction": direction, "amount": amount,
+                            "duration": duration, "balance_at_send": self.active_balance_id})
+
+    async def fetch_candles(self, active_id, duration, total):
+        self.fetched.append(active_id)
+        return self.handlers[active_id]()
+
+
+class DemoGuardTests(unittest.TestCase):
+    def setUp(self):
+        self._polls = (m.DEMO_SWITCH_POLLS, m.DEMO_SWITCH_POLL_INTERVAL)
+        m.DEMO_SWITCH_POLLS, m.DEMO_SWITCH_POLL_INTERVAL = 2, 0.0
+
+    def tearDown(self):
+        m.DEMO_SWITCH_POLLS, m.DEMO_SWITCH_POLL_INTERVAL = self._polls
+
+    def gw(self, client=None, max_orders=1):
+        client = client or FakeDemoClient()
+        return client, m.DemoGateway(client, max_orders)
+
+    def test_selects_and_verifies_the_practice_balance(self):
+        client, gw = self.gw()
+        info = asyncio.run(gw.select_practice())
+        self.assertEqual(client.switches, [FakeDemoClient.PRACTICE])
+        self.assertTrue(info["practice_verified_active"] and not info["was_practice_before_switch"])
+        self.assertEqual(client.active_balance_id, FakeDemoClient.PRACTICE)
+
+    def test_no_switch_call_when_practice_already_active(self):
+        client, gw = self.gw(FakeDemoClient(active=FakeDemoClient.PRACTICE))
+        info = asyncio.run(gw.select_practice())
+        self.assertEqual(client.switches, [])
+        self.assertTrue(info["was_practice_before_switch"])
+
+    def test_switch_that_does_not_take_effect_refuses_everything(self):
+        client, gw = self.gw(FakeDemoClient(switch_works=False))
+        with self.assertRaisesRegex(m.DemoGuardError, "did not become the practice"):
+            asyncio.run(gw.select_practice())
+        with self.assertRaises(m.DemoGuardError):
+            asyncio.run(gw.place_demo_order(76, "CALL", 1.0, 60))
+        self.assertEqual(client.orders, [])
+
+    def test_missing_or_duplicate_practice_balance_refused(self):
+        for balances in ([DBal(1, 111)], [DBal(4, 222), DBal(4, 333)], []):
+            client, gw = self.gw(FakeDemoClient(balances=balances))
+            with self.assertRaises(m.DemoGuardError):
+                asyncio.run(gw.select_practice())
+            self.assertEqual(client.switches, [])
+
+    def test_order_before_practice_selected_is_refused(self):
+        client, gw = self.gw()
+        with self.assertRaisesRegex(m.DemoGuardError, "never selected"):
+            asyncio.run(gw.place_demo_order(76, "CALL", 1.0, 60))
+        self.assertEqual(client.orders, [])
+
+    def test_order_goes_out_on_the_practice_balance_with_exact_parameters(self):
+        client, gw = self.gw()
+        asyncio.run(gw.select_practice())
+        res = asyncio.run(gw.place_demo_order(76, "PUT", 1.0, 60))
+        self.assertTrue(res["sent"])
+        self.assertEqual(client.orders, [{"active_id": 76, "direction": "put", "amount": 1.0, "duration": 60,
+                                          "balance_at_send": FakeDemoClient.PRACTICE}])
+
+    def test_bad_stake_duration_direction_or_id_refused(self):
+        client, gw = self.gw(max_orders=5)
+        asyncio.run(gw.select_practice())
+        for args in ((76, "CALL", 2.0, 60), (76, "CALL", 0.5, 60), (76, "CALL", 1.0, 120), (76, "CALL", 1.0, 30),
+                     (76, "BUY", 1.0, 60), (76, "call", 1.0, 60), (0, "CALL", 1.0, 60), (True, "CALL", 1.0, 60),
+                     ("76", "CALL", 1.0, 60)):
+            with self.assertRaises(m.DemoGuardError, msg=args):
+                asyncio.run(gw.place_demo_order(*args))
+        self.assertEqual(client.orders, [])
+
+    def test_order_cap_and_hard_cap(self):
+        client, gw = self.gw(max_orders=2)
+        asyncio.run(gw.select_practice())
+        asyncio.run(gw.place_demo_order(76, "CALL", 1.0, 60))
+        asyncio.run(gw.place_demo_order(76, "PUT", 1.0, 60))
+        with self.assertRaisesRegex(m.DemoGuardError, "cap"):
+            asyncio.run(gw.place_demo_order(76, "CALL", 1.0, 60))
+        self.assertEqual(len(client.orders), 2)
+        self.assertEqual(m.DemoGateway(FakeDemoClient(), 99).max_orders, m.DEMO_HARD_CAP_ORDERS)
+        self.assertEqual(m.DemoGateway(FakeDemoClient(), 0).max_orders, 0)
+        c0, g0 = self.gw(max_orders=0)
+        asyncio.run(g0.select_practice())
+        with self.assertRaises(m.DemoGuardError):
+            asyncio.run(g0.place_demo_order(76, "CALL", 1.0, 60))
+        self.assertEqual(c0.orders, [])
+
+    def test_balance_flipping_back_to_real_blocks_the_order(self):
+        client, gw = self.gw()
+        asyncio.run(gw.select_practice())
+        client.active_balance_id = FakeDemoClient.REAL            # something switched the account behind our back
+        with self.assertRaisesRegex(m.DemoGuardError, "NOT the practice"):
+            asyncio.run(gw.place_demo_order(76, "CALL", 1.0, 60))
+        self.assertEqual(client.orders, [])
+
+    def test_gateway_cannot_be_reconfigured_and_hides_other_methods(self):
+        client, gw = self.gw()
+        with self.assertRaises(AttributeError):
+            gw.max_orders = 99
+        for name in ("buy_blitz", "change_balance", "get_balances", "dispatcher"):
+            with self.assertRaises(AttributeError):
+                getattr(gw, name)
+
+    def test_event_capture_redacts_account_identifying_fields(self):
+        client, gw = self.gw()
+        self.assertTrue(gw.attach_event_capture())
+        self.assertEqual(sorted(client.dispatcher.handlers), sorted(m.DEMO_EVENT_NAMES))
+        client.dispatcher.emit("position-changed", {"name": "position-changed", "msg": {
+            "user_balance_id": 222, "user_id": 5, "status": "closed", "pnl": 0.84,
+            "nested": {"balance_amount": 9999.5, "instrument": "turbo"}, "ssid": "secret-token"}})
+        blob = json.dumps(gw.events)
+        for leaked in ("222", "9999.5", "secret-token", "user_id", "balance"):
+            self.assertNotIn(leaked, blob)
+        self.assertIn("closed", blob)
+        self.assertIn("0.84", blob)
+        for _ in range(300):
+            client.dispatcher.emit("order-created", {"k": 1})
+        self.assertLessEqual(len(gw.events), 200)
+
+    def test_event_capture_absent_dispatcher_is_reported(self):
+        client = FakeDemoClient()
+        del client.dispatcher
+        self.assertFalse(m.DemoGateway(client).attach_event_capture())
+
+    # ------------- modes
+    def run_mode(self, coro_fn, client):
+        tmp = Path(tempfile.mkdtemp())
+        args = SimpleNamespace(output_dir=tmp, pair="EURUSD_OTC", catalogue="turbo", cycles=2, limit=150,
+                               poll_offset=5.0, max_runtime=1800.0, max_orders=1)
+        with self.assertLogs("iq_otc_trend_rider", level="INFO") as cm:
+            code = asyncio.run(coro_fn(args, client))
+        return code, tmp, "\n".join(cm.output)
+
+    def test_demo_check_switches_to_practice_and_sends_no_order(self):
+        client = FakeDemoClient()
+        code, tmp, logs = self.run_mode(lambda a, c: m.run_demo_check(a, lambda: m.DemoGateway(c, 0)), client)
+        self.assertEqual(code, 0)
+        self.assertEqual(client.orders, [])
+        self.assertIn("DEMO_GUARD_OK", logs)
+        self.assertEqual(json.loads((tmp / "demo_summary.json").read_text())["order_count"], 0)
+        self.assertEqual(client.closed, 1)
+
+    def test_demo_check_fails_closed_when_switch_does_not_work(self):
+        client = FakeDemoClient(switch_works=False)
+        code, tmp, logs = self.run_mode(lambda a, c: m.run_demo_check(a, lambda: m.DemoGateway(c, 0)), client)
+        self.assertEqual(code, 1)
+        self.assertIn("DEMO_GUARD_FAIL", logs)
+        self.assertEqual(client.orders, [])
+
+    def test_demo_test_sends_exactly_one_practice_order_and_saves_events(self):
+        client = FakeDemoClient()
+        slept = []
+
+        async def sleeper(sec):
+            slept.append(sec)
+            client.dispatcher.emit("position-changed", {"status": "closed", "user_balance_id": 222})
+        code, tmp, logs = self.run_mode(
+            lambda a, c: m.run_demo_test(a, lambda: m.DemoGateway(c, 1), sleeper=sleeper), client)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(client.orders), 1)
+        self.assertEqual(client.orders[0]["balance_at_send"], FakeDemoClient.PRACTICE)
+        self.assertEqual(slept, [m.DEMO_DURATION_SECONDS + 25])
+        events = json.loads((tmp / "demo_events.json").read_text())
+        self.assertEqual(events, [{"status": "closed"}])
+        summary = json.loads((tmp / "demo_summary.json").read_text())
+        self.assertEqual((summary["order_count"], summary["events_captured"]), (1, 1))
+        self.assertIn("DEMO_ORDER_SENT", logs)
+
+    def test_demo_test_sends_nothing_when_guard_fails_or_pair_closed(self):
+        for client in (FakeDemoClient(switch_works=False),
+                       FakeDemoClient(catalogue={76: {"ticker": "EURUSD-OTC", "is_open": False}})):
+            code, tmp, logs = self.run_mode(
+                lambda a, c: m.run_demo_test(a, lambda: m.DemoGateway(c, 1)), client)
+            self.assertEqual(code, 1)
+            self.assertEqual(client.orders, [])
+
+    def rows_now(self, clock):
+        last_open = (int(clock.t) // 60 - 1) * 60
+        return call_rows(start=last_open - (CALL_N - 1) * 60)
+
+    def test_demo_trade_orders_on_signals_up_to_the_cap_and_never_more(self):
+        clock = Clock(T0 + 200 * 60 + 65)
+        cat = {76: {"ticker": "EURUSD-OTC", "is_open": True}, 81: {"ticker": "GBPUSD-OTC", "is_open": True}}
+        client = FakeDemoClient(catalogue=cat, handlers={76: lambda: self.rows_now(clock),
+                                                         81: lambda: self.rows_now(clock)})
+        tmp = Path(tempfile.mkdtemp())
+        args = SimpleNamespace(output_dir=tmp, catalogue="turbo", cycles=1, limit=150, poll_offset=5.0,
+                               max_runtime=1800.0, max_orders=1)
+        with self.assertLogs("iq_otc_trend_rider", level="INFO") as cm:
+            code = asyncio.run(m.run_demo_trade(args, client_factory=lambda: m.DemoGateway(client, 1),
+                                                clock=clock, sleeper=clock.sleep))
+        logs = "\n".join(cm.output)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(client.orders), 1)                              # two signals, cap is one
+        self.assertEqual(client.orders[0]["balance_at_send"], FakeDemoClient.PRACTICE)
+        self.assertEqual(client.orders[0]["amount"], 1.0)
+        self.assertIn("DEMO_ORDER_FAIL", logs)                               # second signal refused by the cap
+        self.assertIn("DEMO_WAITING_FOR_RESULTS", logs)
+        orders = json.loads((tmp / "demo_orders.json").read_text())
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(json.loads((tmp / "scan_summary.json").read_text())["signals"], 2)
+
+    def test_demo_trade_aborts_before_scanning_if_guard_fails(self):
+        clock = Clock(T0 + 200 * 60 + 65)
+        client = FakeDemoClient(switch_works=False, handlers={76: lambda: self.rows_now(clock)})
+        tmp = Path(tempfile.mkdtemp())
+        args = SimpleNamespace(output_dir=tmp, catalogue="turbo", cycles=1, limit=150, poll_offset=5.0,
+                               max_runtime=1800.0, max_orders=3)
+        with self.assertLogs("iq_otc_trend_rider", level="INFO"):
+            code = asyncio.run(m.run_demo_trade(args, client_factory=lambda: m.DemoGateway(client, 3),
+                                                clock=clock, sleeper=clock.sleep))
+        self.assertEqual(code, 1)
+        self.assertEqual((client.orders, client.fetched), ([], []))
+        self.assertEqual(json.loads((tmp / "scan_summary.json").read_text())["aborted"], "DEMO_GUARD_FAIL")
+
+    def test_plain_scan_still_cannot_order_even_if_the_client_could(self):
+        clock = Clock(T0 + 200 * 60 + 65)
+        client = FakeDemoClient(handlers={76: lambda: self.rows_now(clock)})
+        tmp = Path(tempfile.mkdtemp())
+        args = SimpleNamespace(output_dir=tmp, catalogue="turbo", cycles=1, limit=150, poll_offset=5.0,
+                               max_runtime=1800.0)
+        with self.assertLogs("iq_otc_trend_rider", level="INFO"):
+            asyncio.run(m.run_scan(args, client_factory=lambda: m.ReadOnlyIQ(client), clock=clock,
+                                   sleeper=clock.sleep))
+        self.assertEqual((client.orders, client.switches), ([], []))
+
+
 # ---------------------------------------------------------------- safety
 FORBIDDEN = re.compile(r"(^|_)(buy|sell|place_order|open_position|execute_order|recovery|martingale|"
                        r"stake_escalat\w*|buy_blitz|buy_digital)($|_)", re.I)
 
 
 class SafetyTests(unittest.TestCase):
-    def test_no_order_identifiers_in_code(self):
-        tree = ast.parse(MAIN_SRC.read_text(encoding="utf-8"))
-        hits = []
+    def _tree(self):
+        return ast.parse(MAIN_SRC.read_text(encoding="utf-8"))
+
+    def test_order_identifiers_exist_only_inside_demo_gateway(self):
+        tree = self._tree()
+        gateway = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "DemoGateway")
+        lo, hi = gateway.lineno, gateway.end_lineno
+        outside, inside = [], 0
         for node in ast.walk(tree):
             names = []
             if isinstance(node, ast.Name):
@@ -1495,8 +1772,52 @@ class SafetyTests(unittest.TestCase):
                 names.append(node.arg)
             for n in names:
                 if FORBIDDEN.search(n):
-                    hits.append((n, getattr(node, "lineno", "?")))
-        self.assertEqual(hits, [])
+                    if lo <= node.lineno <= hi:
+                        inside += 1
+                    else:
+                        outside.append((n, node.lineno))
+        self.assertEqual(outside, [])
+        self.assertEqual(inside, 1)                                   # exactly one order call exists
+
+    def test_place_demo_order_is_called_only_from_the_demo_paths(self):
+        tree = self._tree()
+        funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        callers = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                    and node.func.attr == "place_demo_order":
+                enclosing = [f for f in funcs if f.lineno <= node.lineno <= f.end_lineno]
+                callers.add(max(enclosing, key=lambda f: f.lineno).name)     # innermost function
+        self.assertEqual(callers, {"_demo_signal_hook", "run_demo_test"})
+
+    def test_read_only_modes_never_reference_the_demo_gateway(self):
+        tree = self._tree()
+        read_only = {"run_poll", "run_history", "run_account", "run_scan", "default_client_factory",
+                     "inspect_api", "replay_pairs"}
+        seen = set()
+        for fn in ast.walk(tree):
+            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name in read_only:
+                seen.add(fn.name)
+                for node in ast.walk(fn):
+                    ident = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
+                    self.assertNotIn(ident, ("DemoGateway", "demo_client_factory", "place_demo_order",
+                                             "select_practice"), fn.name)
+        self.assertEqual(seen, read_only)
+
+    def test_demo_modes_require_the_typed_confirmation_before_anything_starts(self):
+        import os
+        for k in ("IQ_EMAIL", "IQ_PASS"):
+            os.environ.pop(k, None)
+        for mode in m.DEMO_MODES:
+            for bad in ([], ["--confirm-demo-only", "yes"], ["--confirm-demo-only", "YES-DEMO-ONLY "]):
+                with self.assertRaises(SystemExit, msg=(mode, bad)):
+                    m.main(["--mode", mode, "--output-dir", tempfile.mkdtemp()] + bad)
+        with self.assertRaises(SystemExit):
+            m.main(["--mode", "demo-trade", "--confirm-demo-only", m.DEMO_CONFIRM_PHRASE, "--max-orders", "6",
+                    "--output-dir", tempfile.mkdtemp()])
+        # right phrase but no credentials: stops at configuration (exit 2), never reaching a broker
+        self.assertEqual(m.main(["--mode", "demo-check", "--confirm-demo-only", m.DEMO_CONFIRM_PHRASE,
+                                 "--output-dir", tempfile.mkdtemp()]), 2)
 
     def test_no_order_strings_called_dynamically(self):
         tree = ast.parse(MAIN_SRC.read_text(encoding="utf-8"))
@@ -1508,7 +1829,7 @@ class SafetyTests(unittest.TestCase):
                 arg = node.args[1] if len(node.args) > 1 else None
                 self.assertTrue(isinstance(arg, ast.Constant) and arg.value in
                                 ("close", "model_dump", "dict", "_asdict", "get_all_actives_status",
-                                 "get_actives", "IQOption", "Candle", "Balance", "type", "model_fields",
+                                 "get_actives", "IQOption", "Candle", "Balance", "type", "id", "active_balance_id", "dispatcher", "add_listener", "model_fields",
                                  "__annotations__", "annotation") or isinstance(arg, ast.Name),
                                 f"unexpected getattr at line {node.lineno}")
 
@@ -1538,7 +1859,8 @@ class SafetyTests(unittest.TestCase):
     def test_stake_is_constant_no_escalation_api(self):
         self.assertEqual(m.STAKE, 1.0)
         src = MAIN_SRC.read_text(encoding="utf-8")
-        self.assertEqual(len(re.findall(r"STAKE\s*=", src)), 1)
+        self.assertEqual(len(re.findall(r"^STAKE\s*=", src, re.M)), 1)
+        self.assertEqual(m.DEMO_MAX_STAKE, m.STAKE)
 
     def test_stdlib_only_imports(self):
         tree = ast.parse(MAIN_SRC.read_text(encoding="utf-8"))
@@ -1700,168 +2022,4 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(code, 0)
 
     def test_websocket_disconnect_all_cycles_fail_exit_nonzero(self):
-        broker = FakeBroker(fetch_script=[ConnectionResetError("ws closed")] * 10)
-        code, summary, logs, _ = self.run_poll(lambda: broker, cycles=3)
-        self.assertEqual(code, 1)
-        self.assertEqual(summary["signals"], 0)
-        self.assertIn("TRANSPORT_FAIL", logs)
-
-    def test_reconnect_limit_aborts(self):
-        brokers = []
-
-        def factory():
-            b = FakeBroker(fetch_script=[ConnectionResetError("x")] * 50)
-            brokers.append(b)
-            return b
-        code, summary, logs, _ = self.run_poll(factory, cycles=30)
-        self.assertEqual(code, 1)
-        self.assertEqual(summary["aborted"], "RECONNECT_LIMIT")
-        self.assertEqual(summary["reconnects"], m.MAX_RECONNECTS)
-
-    def test_malformed_candle_no_signal(self):
-        rows = self.good_rows()
-        rows[50]["high"] = rows[50]["low"] - 0.01
-        code, summary, logs, _ = self.run_poll(lambda: FakeBroker(fetch_script=[rows]), cycles=1)
-        self.assertEqual(summary["failures_by_category"], {"MALFORMED": 1})
-        self.assertEqual(summary["signals"], 0)
-
-    def test_duplicate_and_out_of_order_timestamps(self):
-        dup = self.good_rows()
-        dup[60] = dict(dup[59])
-        ooo = self.good_rows()
-        ooo[70], ooo[71] = ooo[71], ooo[70]
-        for rows in (dup, ooo):
-            code, summary, _, _ = self.run_poll(lambda r=rows: FakeBroker(fetch_script=[r]), cycles=1)
-            self.assertEqual(summary["failures_by_category"], {"MALFORMED": 1})
-            self.assertEqual(summary["signals"], 0)
-
-    def test_stale_data_no_signal(self):
-        rows = self.good_rows()
-        code, summary, _, _ = self.run_poll(lambda: FakeBroker(fetch_script=[rows]), cycles=1,
-                                            clock_start=rows[-1]["from_time"] + 900)
-        self.assertEqual(summary["failures_by_category"], {"STALE": 1})
-        self.assertEqual(summary["signals"], 0)
-
-    def test_session_gap_logged_as_gap_not_malformed(self):
-        rows = self.good_rows()
-        del rows[100:104]
-        code, summary, logs, _ = self.run_poll(lambda: FakeBroker(fetch_script=[rows]), cycles=1,
-                                               clock_start=rows[-1]["from_time"] + 65)
-        self.assertEqual(summary["failures_by_category"], {"SESSION_GAP": 1})
-        self.assertIn("SESSION_GAP", logs)
-        self.assertNotIn("MALFORMED", logs)
-
-    def test_workflow_runtime_limit_stops_safely(self):
-        rows = self.good_rows()
-        broker = FakeBroker(fetch_script=[rows] * 10)
-        code, summary, logs, _ = self.run_poll(lambda: broker, cycles=10, max_runtime=100.0)
-        self.assertEqual(summary["aborted"], "RUNTIME_LIMIT")
-        self.assertEqual(code, 1)
-        self.assertIn("WORKFLOW_RUNTIME_LIMIT", logs)
-        self.assertLess(broker.fetches, 10)
-        self.assertEqual(broker.closes, 1)
-
-    def test_raw_shape_evidence_recorded(self):
-        rows = [dict(r, id=1_000_000 + i) for i, r in enumerate(self.good_rows())]
-        code, summary, logs, _ = self.run_poll(lambda: FakeBroker(fetch_script=[rows]), cycles=1)
-        shape = summary["raw_shape"]
-        self.assertTrue(shape["has_from_time"] and shape["has_id_field"])
-        self.assertEqual(shape["last_open_field_used"], "from_time")
-        self.assertFalse(shape["last_raw_candle_still_forming"])
-        self.assertIn("RAW_SHAPE", logs)
-
-    def test_poll_alignment(self):
-        self.assertAlmostEqual(m.seconds_until_next_poll(T0 + 10, 5), 55.0)
-        self.assertAlmostEqual(m.seconds_until_next_poll(T0 + 62, 5), 3.0)
-        self.assertGreaterEqual(m.seconds_until_next_poll(T0 + 59.99, 5), 5.0)
-
-    def test_missing_credentials_without_factory(self):
-        import os
-        for k in ("IQ_EMAIL", "IQ_PASS"):
-            os.environ.pop(k, None)
-        with self.assertRaises(RuntimeError):
-            asyncio.run(m.run_poll(poll_args(tempfile.mkdtemp())))
-
-
-class CliTests(unittest.TestCase):
-    def test_offline_mode_roundtrip(self):
-        tmp = Path(tempfile.mkdtemp())
-        rows = gen_rows(8, 0.00004, n=600)
-        with (tmp / "c.csv").open("w", newline="") as fh:
-            import csv
-            w = csv.DictWriter(fh, fieldnames=["from_time", "open", "high", "low", "close"])
-            w.writeheader()
-            w.writerows(rows)
-        code = m.main(["--mode", "offline", "--csv", str(tmp / "c.csv"), "--output-dir", str(tmp / "out")])
-        self.assertEqual(code, 0)
-        self.assertTrue((tmp / "out" / "trend_rider_simulated_ledger.csv").exists())
-        summary = json.loads((tmp / "out" / "offline_summary.json").read_text())
-        self.assertGreaterEqual(summary["primary"]["trades"], 1)
-        self.assertEqual(summary["evaluations"], 600 - 3 - (m.MIN_CONTIGUOUS_CANDLES - 1))
-
-    def test_offline_bad_csv_fails_closed(self):
-        tmp = Path(tmp_dir := tempfile.mkdtemp())
-        (tmp / "c.csv").write_text("id,open,high,low,close\n1,1,1,1,1\n")
-        self.assertEqual(m.main(["--mode", "offline", "--csv", str(tmp / "c.csv"), "--output-dir", str(tmp / "o")]), 1)
-
-    def test_inspect_mode_without_myiq_does_not_crash(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.assertEqual(m.main(["--mode", "inspect", "--output-dir", str(tmp)]), 0)
-        report = json.loads((tmp / "api_inspection.json").read_text())
-        self.assertIn("python", report)
-
-    def test_argument_limits(self):
-        with self.assertRaises(SystemExit):
-            m.main(["--cycles", "0"])
-        with self.assertRaises(SystemExit):
-            m.main(["--cycles", str(m.MAX_CYCLES + 1)])
-        with self.assertRaises(SystemExit):
-            m.main(["--limit", "50"])
-        with self.assertRaises(SystemExit):
-            m.main(["--pair", "BTCUSD"])
-
-
-# ---------------------------------------------------------------- workflow / package files
-class WorkflowTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        try:
-            import yaml
-        except ImportError:
-            raise unittest.SkipTest("PyYAML not installed")
-        path = HERE / ".github" / "workflows" / "iq-otc-trend-rider-dry.yml"
-        if not path.exists():
-            raise unittest.SkipTest("workflow file not present in this layout")
-        cls.text = path.read_text(encoding="utf-8")
-        cls.wf = yaml.safe_load(cls.text)
-
-    def test_valid_and_read_only_permissions(self):
-        self.assertEqual(self.wf["permissions"], {"contents": "read"})
-        trig = self.wf.get("on", self.wf.get(True))
-        self.assertIn("workflow_dispatch", trig)
-
-    def test_timeout_and_python(self):
-        job = next(iter(self.wf["jobs"].values()))
-        self.assertLessEqual(job["timeout-minutes"], 355)   # GitHub hosted jobs end at 360 min
-        py = [s for s in job["steps"] if "setup-python" in s.get("uses", "")][0]
-        self.assertEqual(str(py["with"]["python-version"]), "3.12")
-
-    def test_secrets_only_in_poll_step(self):
-        job = next(iter(self.wf["jobs"].values()))
-        holders = [s["name"] for s in job["steps"] if "secrets." in json.dumps(s)]
-        self.assertEqual(len(holders), 1)
-        self.assertNotIn("echo", "".join(s.get("run", "") for s in job["steps"] if "secrets." in json.dumps(s)).lower().split("python")[0])
-
-    def test_no_order_words_in_workflow(self):
-        self.assertIsNone(re.search(r"\b(buy|sell|place_order|martingale)\b", self.text, re.I))
-
-    def test_requirements_pinned(self):
-        req = (HERE / "requirements.txt").read_text()
-        self.assertIn("myiq==0.1.3", req)
-        for line in req.splitlines():
-            if line.strip() and not line.startswith("#"):
-                self.assertIn("==", line)
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+        broker = FakeBroker(fetch_scrip
