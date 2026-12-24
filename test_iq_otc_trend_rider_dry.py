@@ -24,6 +24,34 @@ MAIN_SRC = HERE / "iq_otc_trend_rider_dry.py"
 T0 = 1_800_000_000  # multiple of 60
 
 
+import contextlib
+import functools
+
+
+@contextlib.contextmanager
+def flags(**kw):
+    """Temporarily set module settings (restored afterwards)."""
+    old = {k: getattr(m, k) for k in kw}
+    for k, v in kw.items():
+        setattr(m, k, v)
+    try:
+        yield
+    finally:
+        for k, v in old.items():
+            setattr(m, k, v)
+
+
+def enabled(**kw):
+    """Decorator: run a test with some (normally disabled) rules switched on."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(self, *a, **k):
+            with flags(**kw):
+                return fn(self, *a, **k)
+        return wrapper
+    return deco
+
+
 # ---------------------------------------------------------------- helpers
 def gen_rows(seed, drift, n=160, start=T0, key="from_time"):
     """Deterministic synthetic M1 candles (uses only Random.random())."""
@@ -39,8 +67,8 @@ def gen_rows(seed, drift, n=160, start=T0, key="from_time"):
     return out
 
 
-CALL_CASE = (0, 0.00004, 165)     # seed, drift, index of the candle that fires a CALL (found by search)
-PUT_CASE = (22, -0.00004, 148)    # same for PUT
+CALL_CASE = (4, 0.00004, 142)     # seed, drift, index of the candle that fires a CALL (found by search)
+PUT_CASE = (7, -0.00004, 108)    # same for PUT
 CALL_N = CALL_CASE[2] + 1
 
 
@@ -442,17 +470,18 @@ class IndicatorTests(unittest.TestCase):
 # ---------------------------------------------------------------- strategy
 class StrategyTests(unittest.TestCase):
     def test_correct_call(self):
-        self.assertEqual(m.decide(snap()), m.Decision("CALL", "SIGNAL"))
-
+        d = m.decide(snap())
+        self.assertEqual((d.direction, d.reason, d.pattern), ("CALL", "SIGNAL", "HAMMER"))
     def test_correct_put(self):
-        self.assertEqual(m.decide(put_snap()), m.Decision("PUT", "SIGNAL"))
-
+        d = m.decide(put_snap())
+        self.assertEqual((d.direction, d.reason, d.pattern), ("PUT", "SIGNAL", "INVERTED_HAMMER"))
     def test_wrong_trend_rejected(self):
         # EMAs say uptrend (and point up) but RSI/DI/candle are the PUT setup -> not a signal
         up_trend = dict(ema20=10.6, ema50=10.3, ema20_prev=10.55, ema50_prev=10.29)
         self.assertEqual(m.decide(put_snap(**up_trend)).reason, "RSI_OUT_OF_RANGE")
         self.assertEqual(m.decide(snap(ema20=10.0, ema50=10.0)).reason, "NO_TREND")
 
+    @enabled(REQUIRE_EMA_POINTING=True)
     def test_emas_must_both_point_in_trade_direction(self):
         self.assertEqual(m.decide(snap(ema20_prev=10.2)).reason, "EMA_NOT_POINTING")      # EMA20 falling
         self.assertEqual(m.decide(snap(ema50_prev=10.0)).reason, "EMA_NOT_POINTING")      # EMA50 flat
@@ -466,22 +495,24 @@ class StrategyTests(unittest.TestCase):
         for rsi in (29.9, 55.0, 10.0):
             self.assertEqual(m.decide(put_snap(rsi14=rsi)).reason, "RSI_OUT_OF_RANGE", rsi)
 
+    @enabled(RSI_DEAD_ZONE=2.0)
     def test_rsi_dead_zone_around_50(self):
         for rsi in (48.5, 50.0, 51.99):
             self.assertEqual(m.decide(snap(rsi14=rsi)).reason, "RSI_NEAR_50", rsi)
             self.assertEqual(m.decide(put_snap(rsi14=rsi)).reason, "RSI_NEAR_50", rsi)
 
     def test_rsi_boundaries_inclusive(self):
-        for rsi in (52.0, 70.0):
+        for rsi in (50.0, 70.0):
             self.assertEqual(m.decide(snap(rsi14=rsi)).direction, "CALL", rsi)
-        for rsi in (30.0, 48.0):
+        for rsi in (30.0, 50.0):
             self.assertEqual(m.decide(put_snap(rsi14=rsi)).direction, "PUT", rsi)
-
+    @enabled(REQUIRE_CHOP_FILTER=True)
     def test_choppy_ema20_blocks_trade(self):
         self.assertEqual(m.decide(snap(chop_crosses=2)).direction, "CALL")
         self.assertEqual(m.decide(snap(chop_crosses=3)).reason, "CHOPPY_EMA20")
         self.assertEqual(m.decide(put_snap(chop_crosses=5)).reason, "CHOPPY_EMA20")
 
+    @enabled(REQUIRE_PULLBACK=True)
     def test_pullback_required(self):
         # CALL: low must come within 0.5 x ATR (0.2) of EMA20 (10.1) and the candle must close above it
         self.assertEqual(m.decide(snap(low=10.31, open=10.35, close=10.45, high=10.46)).reason, "NO_PULLBACK")
@@ -491,6 +522,7 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(m.decide(put_snap(high=9.85, open=9.84, close=9.7, low=9.6)).reason, "NO_PULLBACK")
         self.assertEqual(m.decide(put_snap(ema20=9.95)).reason, "NO_PULLBACK")              # closes above EMA20 (10.0 > 9.95)
 
+    @enabled(REQUIRE_PULLBACK=True)
     def test_pullback_reach_boundary(self):
         # reach limit = ema20 + 0.5*atr = 10.3: just inside passes the pullback rule (then fails the hammer rule)
         self.assertEqual(m.decide(snap(low=10.29, open=10.31, close=10.45, high=10.46, atr14=0.4)).reason,
@@ -504,6 +536,7 @@ class StrategyTests(unittest.TestCase):
         res = m.process_cycle(rows, now_after(rows), "EURUSD_OTC", m.PairState())
         self.assertEqual(res.signal.adx_above_preferred_25, res.signal.adx14 > 25)
 
+    @enabled(REQUIRE_TREND_STRENGTH=True)
     def test_trend_strength_confirmation(self):
         # |EMA20-EMA50| must be at least 0.5 x ATR14 (0.2 here)
         self.assertEqual(m.decide(snap(ema20=10.1, ema50=9.95, ema50_prev=9.94)).reason, "TREND_TOO_WEAK")   # gap .15
@@ -516,6 +549,7 @@ class StrategyTests(unittest.TestCase):
         finally:
             m.REQUIRE_TREND_STRENGTH = old
 
+    @enabled(REQUIRE_FOLLOW_THROUGH=True)
     def test_follow_through_confirmation(self):
         cs = [m.Candle(T0 + 60 * k, 10, 10.1, 9.9, 10) for k in range(60)]
         hammer = m.Candle(T0 + 60 * 58, 10.0, 10.23, 9.5, 10.2)
@@ -540,13 +574,18 @@ class StrategyTests(unittest.TestCase):
         finally:
             m.REQUIRE_FOLLOW_THROUGH = old
 
-    def test_follow_through_snapshot_is_the_hammer_candle(self):
-        rows = call_rows()
-        cs = m.normalize_candles(rows)
-        ind = m.compute_indicators(cs)
-        d, sn = m.evaluate(cs, ind, len(cs) - 1)
-        self.assertEqual(d.direction, "CALL")
-        self.assertEqual(sn.ts, cs[-2].ts)
+    def test_disabled_rules_are_really_off_by_default(self):
+        for name in ("REQUIRE_EMA_POINTING", "REQUIRE_PULLBACK", "REQUIRE_CHOP_FILTER", "REQUIRE_TREND_STRENGTH",
+                     "REQUIRE_FOLLOW_THROUGH", "REJ_REQUIRE_CLOSE_DIRECTION"):
+            self.assertIs(getattr(m, name), False, name)
+        self.assertEqual(m.RSI_DEAD_ZONE, 0.0)
+        self.assertTrue(m.REQUIRE_ADX_RISING)                                # the user kept ADX rising
+        self.assertEqual(m.EXPIRY_SECONDS, 60)
+        # a setup that the removed rules used to refuse now passes: EMAs not pointing, price far from EMA20,
+        # choppy, RSI exactly 50, weak trend, red hammer
+        d = m.decide(snap(ema20_prev=10.5, ema50_prev=9.9, ema20=10.1, ema50=10.05, rsi14=50.0, chop_crosses=9,
+                          open=10.2, close=10.0, low=9.5, high=10.23, atr14=5.0))
+        self.assertEqual((d.direction, d.pattern), ("CALL", "HAMMER"))
 
     def test_adx_rising_switch(self):
         flat = snap(adx_hist=(25.0, 24.0, 23.0, 22.0))
@@ -587,23 +626,22 @@ class StrategyTests(unittest.TestCase):
             {"open": o, "close": c, "high": hi, "low": lo}, d)
         # textbook hammer: small body near the top, long lower wick, tiny upper wick
         self.assertTrue(h(10.00, 10.20, 10.23, 9.50))
-        # user's rules: CALL needs a GREEN candle, so a red hammer and a doji are rejected
-        self.assertFalse(h(10.20, 10.00, 10.23, 9.50))
-        self.assertFalse(h(10.0, 10.0, 10.01, 9.50))
+        # user 2026-12-23: ANY colour is fine for the hammer shape (red hammer, doji-style hammer)
+        self.assertTrue(h(10.20, 10.00, 10.23, 9.50))
+        self.assertTrue(h(10.0, 10.0, 10.01, 9.50))
         # body too large (not "small body")
         self.assertFalse(h(9.7, 10.2, 10.23, 9.5))
         # lower wick not long enough (< 60% of range)
         self.assertFalse(h(10.0, 10.1, 10.15, 9.85))
         # long upper wick as well (not "little or no" opposite wick)
         self.assertFalse(h(10.0, 10.1, 10.9, 9.2))
-        # inverted hammer for PUT mirrors the rule on the upper wick
-        self.assertTrue(h(10.2, 10.0, 10.7, 9.97, "PUT"))              # red candle, long upper wick
-        self.assertFalse(h(10.0, 10.2, 10.7, 9.97, "PUT"))             # green candle is not a bearish rejection
+        # inverted hammer for PUT mirrors the rule on the upper wick, either colour
+        self.assertTrue(h(10.2, 10.0, 10.7, 9.97, "PUT"))
+        self.assertTrue(h(10.0, 10.2, 10.7, 9.97, "PUT"))
         self.assertFalse(h(10.2, 10.0, 10.23, 9.50, "PUT"))
         # zero range and unknown direction
         self.assertFalse(h(1, 1, 1, 1))
         self.assertFalse(h(10.0, 10.2, 10.23, 9.5, "HOLD"))
-
     def test_each_hammer_threshold_is_independently_enforced(self):
         h = lambda o, c, hi, lo: m.rejection_candle({"open": o, "close": c, "high": hi, "low": lo}, "CALL")
         # reference: a valid hammer on a 1.0-range candle
@@ -619,14 +657,9 @@ class StrategyTests(unittest.TestCase):
 
     def test_colour_switch(self):
         red_hammer = {"open": 10.2, "close": 10.0, "high": 10.23, "low": 9.5}
-        self.assertFalse(m.rejection_candle(red_hammer, "CALL"))          # default: colour required
-        old = m.REJ_REQUIRE_CLOSE_DIRECTION
-        m.REJ_REQUIRE_CLOSE_DIRECTION = False
-        try:
-            self.assertTrue(m.rejection_candle(red_hammer, "CALL"))        # shape only
-        finally:
-            m.REJ_REQUIRE_CLOSE_DIRECTION = old
-
+        self.assertTrue(m.rejection_candle(red_hammer, "CALL"))           # default: any colour
+        with flags(REJ_REQUIRE_CLOSE_DIRECTION=True):
+            self.assertFalse(m.rejection_candle(red_hammer, "CALL"))       # colour switch on: needs a green candle
     def test_nan_inputs_insufficient(self):
         self.assertEqual(m.decide(snap(rsi14=float("nan"))).reason, "INSUFFICIENT_HISTORY")
         self.assertEqual(m.decide(snap(adx_hist=(float("nan"), 1, 2, 3))).reason, "INSUFFICIENT_HISTORY")
@@ -1759,7 +1792,7 @@ class DemoGuardTests(unittest.TestCase):
                                                          81: lambda: self.rows_now(clock)})
         tmp = Path(tempfile.mkdtemp())
         args = SimpleNamespace(output_dir=tmp, catalogue="turbo", cycles=1, limit=150, poll_offset=5.0,
-                               max_runtime=1800.0, max_orders=1)
+                               max_runtime=1800.0, max_orders=1, timing="closed")
         with self.assertLogs("iq_otc_trend_rider", level="INFO") as cm:
             code = asyncio.run(m.run_demo_trade(args, client_factory=lambda: m.DemoGateway(client, 1),
                                                 clock=clock, sleeper=clock.sleep))
@@ -1789,7 +1822,7 @@ class DemoGuardTests(unittest.TestCase):
                                 handlers={76: lambda: self.rows_now(clock), 81: lambda: self.rows_now(clock)})
         tmp = Path(tempfile.mkdtemp())
         args = SimpleNamespace(output_dir=tmp, catalogue="turbo", cycles=2, limit=150, poll_offset=5.0,
-                               max_runtime=100000.0, max_orders=1)
+                               max_runtime=100000.0, max_orders=1, timing="closed")
 
         async def go():
             return await asyncio.wait_for(
@@ -1806,7 +1839,7 @@ class DemoGuardTests(unittest.TestCase):
         client = FakeDemoClient(handlers={76: lambda: self.rows_now(clock)}, order_delay=1.0)
         tmp = Path(tempfile.mkdtemp())
         args = SimpleNamespace(output_dir=tmp, catalogue="turbo", cycles=1, limit=150, poll_offset=5.0,
-                               max_runtime=1800.0, max_orders=1)
+                               max_runtime=1800.0, max_orders=1, timing="closed")
         old = m.DEMO_RESULT_TIMEOUT
         m.DEMO_RESULT_TIMEOUT = 0.05
         try:
@@ -1826,7 +1859,7 @@ class DemoGuardTests(unittest.TestCase):
         client = FakeDemoClient(switch_works=False, handlers={76: lambda: self.rows_now(clock)})
         tmp = Path(tempfile.mkdtemp())
         args = SimpleNamespace(output_dir=tmp, catalogue="turbo", cycles=1, limit=150, poll_offset=5.0,
-                               max_runtime=1800.0, max_orders=3)
+                               max_runtime=1800.0, max_orders=3, timing="closed")
         with self.assertLogs("iq_otc_trend_rider", level="INFO"):
             code = asyncio.run(m.run_demo_trade(args, client_factory=lambda: m.DemoGateway(client, 3),
                                                 clock=clock, sleeper=clock.sleep))
@@ -1882,6 +1915,425 @@ class DemoResultTests(unittest.TestCase):
         self.assertEqual((empty["results"], empty["win_rate_ex_ties"], empty["total_pnl_usd"]), (0, None, 0.0))
 
 
+
+LIVE_EVENTS = json.loads('[{"name": "position-changed", "msg": {"external_id": 14566014529, "active_id": 1380, "status": "open", "open_quote": 17.790275, "open_time": 1797994636582, "pnl": -0.99, "invest": 1, "raw_event": {"binary_options_option_changed1": {"option_id": 14566014529, "active_id": 1380, "profit_percent": 184, "direction": "call", "result": "opened", "amount": 1, "expiration_size": 60, "rollover_params": {"amount_multiplier": 2, "max_count": 5, "offset": 0, "deadtime": 5, "offset_from_expiration": 60}, "open_time": 1797994636, "expiration_time": 1797994696}}}}, {"name": "position-changed", "msg": {"external_id": 14566014529, "active_id": 1380, "status": "closed", "open_quote": 17.790275, "close_quote": 17.784245, "close_reason": "loose", "open_time": 1797994636582, "close_time": 1797994696000, "pnl": -1, "invest": 1, "raw_event": {"binary_options_option_changed1": {"option_id": 14566014529, "active_id": 1380, "profit_percent": 184, "direction": "call", "result": "loose", "amount": 1, "expiration_size": 60, "rollover_params": {"amount_multiplier": 2, "max_count": 5, "offset": 0, "deadtime": 5, "offset_from_expiration": 60}, "open_time": 1797994636, "expiration_time": 1797994696}}}}]')
+
+
+class DemoFactsTests(unittest.TestCase):
+    """Built from the real broker events of the 2026-12-23 demo-trade run (USDZAR_OTC call, a loss)."""
+    OID = 14566014529
+
+    def test_facts_from_the_real_events(self):
+        facts = m.order_facts_from_events(LIVE_EVENTS, self.OID)
+        self.assertEqual(facts["payout_percent"], 84)                       # profit_percent 184
+        self.assertEqual(facts["open_quote"], 17.790275)
+        self.assertEqual(facts["close_quote"], 17.784245)
+        self.assertEqual(facts["close_reason"], "loose")
+        self.assertEqual(facts["status"], "closed")
+        self.assertEqual(facts["expiration_seconds"], 60)
+        self.assertTrue(facts["rollover_params_present"])
+        self.assertAlmostEqual(facts["price_move_pct"], -0.0339, places=4)
+
+    def test_facts_for_another_order_id_are_empty(self):
+        self.assertEqual(m.order_facts_from_events(LIVE_EVENTS, 999), {})
+        self.assertEqual(m.order_facts_from_events([], self.OID), {})
+        self.assertEqual(m.order_facts_from_events([{"x": 1}, None, "junk"], self.OID), {})
+
+    def test_event_option_id_reads_both_places(self):
+        self.assertEqual(m._event_option_id(LIVE_EVENTS[0]), self.OID)
+        only_raw = {"msg": {"raw_event": {"binary_options_option_changed1": {"option_id": 5}}}}
+        self.assertEqual(m._event_option_id(only_raw), 5)
+        self.assertIsNone(m._event_option_id({"msg": {"external_id": True}}))
+        self.assertIsNone(m._event_option_id({"nothing": 1}))
+
+    def test_real_loss_is_classified_loss_and_summarised(self):
+        res = {"status": "closed", "result": "loose", "profit": -1, "pnl": -1, "order_id": self.OID}
+        self.assertEqual(m.classify_demo_result(res), {"outcome": "LOSS", "pnl": -1.0})
+        s = m.summarize_demo_orders([res])
+        self.assertEqual((s["wins"], s["losses"], s["total_pnl_usd"]), (0, 1, -1.0))
+
+    def test_extra_option_halts_further_orders(self):
+        client = FakeDemoClient()
+        gw = m.DemoGateway(client, 5)
+        asyncio.run(gw.select_practice())
+        gw.attach_event_capture()
+        asyncio.run(gw.place_demo_order(76, "CALL", 1.0, 60))
+        for e in LIVE_EVENTS:                                          # the one option we ordered: fine
+            e = json.loads(json.dumps(e))
+            e["msg"]["external_id"] = 111
+            client.dispatcher.emit("position-changed", e)
+        self.assertIsNone(gw.halted)
+        second = json.loads(json.dumps(LIVE_EVENTS[0]))
+        second["msg"]["external_id"] = 222                              # a SECOND option appears: rollover / repeat
+        with self.assertLogs("iq_otc_trend_rider", level="ERROR"):
+            client.dispatcher.emit("position-changed", second)
+        self.assertIn("possible rollover", gw.halted)
+        with self.assertRaisesRegex(m.DemoGuardError, "halted"):
+            asyncio.run(gw.place_demo_order(76, "PUT", 1.0, 60))
+        self.assertEqual(len(client.orders), 1)
+
+    def test_demo_test_saves_the_brokers_own_facts(self):
+        client = FakeDemoClient()
+        original = client.buy_blitz
+
+        async def buy_and_emit(active_id, direction, amount, duration):
+            await original(active_id, direction, amount, duration)
+            for e in LIVE_EVENTS:
+                client.dispatcher.emit("position-changed", e)
+            return {"status": "closed", "result": "loose", "profit": -1, "pnl": -1, "order_id": DemoFactsTests.OID}
+        client.buy_blitz = buy_and_emit
+        tmp = Path(tempfile.mkdtemp())
+        args = SimpleNamespace(output_dir=tmp, pair="EURUSD_OTC", catalogue="turbo")
+        gw_holder = {}
+
+        def factory():
+            gw_holder["gw"] = m.DemoGateway(client, 1)
+            return gw_holder["gw"]
+
+        async def fast_sleep(_):
+            return None
+        with self.assertLogs("iq_otc_trend_rider", level="INFO"):
+            # one broker option, but our fake emits events for option OID while counting 1 order -> no halt
+            code = asyncio.run(m.run_demo_test(args, factory, sleeper=fast_sleep))
+        self.assertEqual(code, 0)
+        summary = json.loads((tmp / "demo_summary.json").read_text())
+        self.assertEqual(summary["order_facts"]["payout_percent"], 84)
+        self.assertEqual(summary["demo_results"]["losses"], 1)
+        self.assertIsNone(summary["halted"])
+
+
+
+class RejectionFamilyTests(unittest.TestCase):
+    """Bullish cases are (open, high, low, close); the bearish twins are the same candles flipped upside down."""
+    ENGULF = ((10.03, 10.27, 9.90, 10.25), (10.20, 10.25, 10.00, 10.05), None)
+    PIERCE = ((9.99, 10.22, 9.95, 10.20), (10.30, 10.32, 10.00, 10.02), None)
+    TWEEZER = ((10.04, 10.18, 10.01, 10.15), (10.20, 10.22, 10.00, 10.05), None)
+    STAR = ((10.22, 10.45, 10.20, 10.40), (10.20, 10.24, 10.15, 10.21), (10.50, 10.52, 10.20, 10.22))
+    HAMMER_RED = ((10.20, 10.23, 9.50, 10.00), None, None)
+    HAMMER_GREEN = ((10.00, 10.23, 9.50, 10.20), None, None)
+
+    def bull(self, case):
+        return m.rejection_patterns("CALL", *case)
+
+    def bear(self, case):
+        flip = lambda c: None if c is None else m._mirror(c)
+        return m.rejection_patterns("PUT", *[flip(c) for c in case])
+
+    def test_each_pattern_fires_for_calls(self):
+        self.assertEqual(self.bull(self.ENGULF), ["BULLISH_ENGULFING"])
+        self.assertEqual(self.bull(self.PIERCE), ["PIERCING_LINE"])
+        self.assertIn("TWEEZER_BOTTOM", self.bull(self.TWEEZER))
+        self.assertIn("MORNING_STAR", self.bull(self.STAR))
+        self.assertEqual(self.bull(self.HAMMER_RED), ["HAMMER"])           # any colour
+        self.assertEqual(self.bull(self.HAMMER_GREEN), ["HAMMER"])
+
+    def test_each_pattern_fires_for_puts_as_the_mirror_image(self):
+        self.assertEqual(self.bear(self.ENGULF), ["BEARISH_ENGULFING"])
+        self.assertEqual(self.bear(self.PIERCE), ["DARK_CLOUD_COVER"])
+        self.assertIn("TWEEZER_TOP", self.bear(self.TWEEZER))
+        self.assertIn("EVENING_STAR", self.bear(self.STAR))
+        self.assertEqual(self.bear(self.HAMMER_RED), ["INVERTED_HAMMER"])
+        self.assertEqual(self.bear(self.HAMMER_GREEN), ["INVERTED_HAMMER"])
+
+    def test_bullish_patterns_do_not_fire_for_puts_and_vice_versa(self):
+        for case in (self.ENGULF, self.PIERCE, self.STAR, self.HAMMER_GREEN):
+            self.assertEqual(m.rejection_patterns("PUT", *case), [], case)
+            flip = [None if c is None else m._mirror(c) for c in case]
+            self.assertEqual(m.rejection_patterns("CALL", *flip), [], case)
+
+    def test_near_misses_do_not_fire(self):
+        # previous candle green: no engulfing / piercing / tweezer
+        green_prev = (10.0, 10.25, 9.95, 10.2)
+        self.assertEqual(m.rejection_patterns("CALL", (10.03, 10.27, 9.90, 10.25), green_prev), [])
+        # engulfing needs the body to cover the previous body (opens above its close here)
+        self.assertEqual(m.rejection_patterns("CALL", (10.08, 10.27, 9.90, 10.25), self.ENGULF[1]), [])
+        # piercing needs a close ABOVE the previous body's midpoint (10.16)
+        self.assertEqual(m.rejection_patterns("CALL", (9.99, 10.20, 9.95, 10.12), self.PIERCE[1]), [])
+        # star: middle candle too big
+        big_mid = (10.10, 10.30, 10.00, 10.25)
+        self.assertNotIn("MORNING_STAR", m.rejection_patterns("CALL", self.STAR[0], big_mid, self.STAR[2]))
+        # a plain doji is not a one-sided rejection
+        self.assertEqual(m.rejection_patterns("CALL", (10.0, 10.3, 9.7, 10.0), None, None), [])
+        # unknown direction / zero-range candle
+        self.assertEqual(m.rejection_patterns("HOLD", *self.ENGULF), [])
+        self.assertEqual(m.rejection_patterns("CALL", (1, 1, 1, 1), (1, 1, 1, 1), (1, 1, 1, 1)), [])
+
+    def test_decide_uses_the_family_and_reports_the_pattern(self):
+        d = m.decide(snap(open=10.03, high=10.27, low=9.90, close=10.25, prev1=self.ENGULF[1]))
+        self.assertEqual((d.direction, d.pattern), ("CALL", "BULLISH_ENGULFING"))
+        d = m.decide(snap(open=10.0, high=10.2, low=10.0, close=10.2, prev1=None))        # no pattern at all
+        self.assertEqual(d.reason, "NO_REJECTION_CANDLE")
+        both = m.decide(snap(open=10.0, high=10.25, low=9.5, close=10.2, prev1=(10.2, 10.25, 9.5, 10.02)))
+        self.assertIn("HAMMER", both.pattern)
+
+    def test_snapshot_carries_the_two_previous_candles(self):
+        cs = [m.Candle(T0 + 60 * k, 10 + k, 11 + k, 9 + k, 10.5 + k) for k in range(60)]
+        ind = {k: [1.0] * 60 for k in ("ema20", "ema50", "rsi14", "plus_di", "minus_di", "adx14", "atr14")}
+        sn = m.snapshot_at(cs, ind, 30)
+        self.assertEqual(sn.prev1, (cs[29].open, cs[29].high, cs[29].low, cs[29].close))
+        self.assertEqual(sn.prev2, (cs[28].open, cs[28].high, cs[28].low, cs[28].close))
+        self.assertIsNone(m.snapshot_at(cs, ind, 0).prev1)
+        self.assertIsNone(m.snapshot_at(cs, ind, 1).prev2)
+
+    def test_pattern_is_recorded_on_the_signal(self):
+        rows = call_rows()
+        res = m.process_cycle(rows, now_after(rows), "EURUSD_OTC", m.PairState())
+        self.assertEqual(res.status, "SIGNAL")
+        self.assertTrue(res.signal.pattern)
+        self.assertIn(res.signal.pattern.split("+")[0], m.BULLISH_NAMES.values())
+
+
+
+# ---------------------------------------------------------------- multi-pair fetching / entry at the open
+class FetchPairsTests(unittest.TestCase):
+    def test_runs_in_parallel_within_the_limit_and_isolates_failures(self):
+        state = {"now": 0, "peak": 0}
+
+        class C:
+            async def fetch_candles(self, active_id, total):
+                state["now"] += 1
+                state["peak"] = max(state["peak"], state["now"])
+                await asyncio.sleep(0.05)
+                state["now"] -= 1
+                if active_id == 3:
+                    raise ConnectionResetError("boom")
+                return [active_id]
+        pairs = [{"pair": f"P{i}", "active_id": i} for i in range(1, 13)]
+        loop_start = __import__("time").monotonic()
+        out = asyncio.run(m.fetch_pairs(C(), pairs, 150, 4))
+        elapsed = __import__("time").monotonic() - loop_start
+        self.assertEqual(state["peak"], 4)
+        self.assertLess(elapsed, 0.05 * 12 * 0.6)                      # far faster than one after another
+        self.assertIsInstance(out["P3"], ConnectionResetError)
+        self.assertEqual(out["P12"], [12])
+        self.assertEqual(len(out), 12)
+
+    def test_per_fetch_timeout(self):
+        class Slow:
+            async def fetch_candles(self, active_id, total):
+                await asyncio.sleep(1.0 if active_id == 2 else 0)
+                return [active_id]
+        out = asyncio.run(m.fetch_pairs(Slow(), [{"pair": "A", "active_id": 1}, {"pair": "B", "active_id": 2}],
+                                        150, 2, timeout=0.05))
+        self.assertEqual(out["A"], [1])
+        self.assertIsInstance(out["B"], asyncio.TimeoutError)
+
+    def test_concurrent_scan_gives_the_same_result_as_sequential(self):
+        def run(conc):
+            clock = Clock(T0 + 200 * 60 + 65)
+            broker = FakeMultiBroker(SCAN_CAT, {76: lambda: ScanTests.fresh(None, clock),
+                                                81: lambda: ScanTests.fresh(None, clock),
+                                                85: lambda: []})
+            tmp = tempfile.mkdtemp()
+            with self.assertLogs("iq_otc_trend_rider", level="INFO"):
+                asyncio.run(m.run_scan(scan_args(tmp, 1, concurrency=conc), client_factory=lambda: m.ReadOnlyIQ(broker),
+                                       clock=clock, sleeper=clock.sleep))
+            d = json.loads((Path(tmp) / "scan_summary.json").read_text())
+            return d["signals"], {k: (v["cycles_ok"], v["failures"], v["signals"]) for k, v in d["per_pair"].items()}
+        self.assertEqual(run(1), run(8))
+
+
+class LiveHarness:
+    """Builds candle responses for the two moments of a minute: just before and just after the close."""
+
+    @staticmethod
+    def rows(clock, before_edit=None, after_edit=None, drop_forming=False):
+        t = clock.t
+        minute = int(t // 60) * 60
+        if t % 60 > 30:                                              # before the close: last row is still forming
+            rows = call_rows(start=minute - (CALL_N - 1) * 60)
+            if before_edit:
+                before_edit(rows[-1])
+            return rows[:-1] if drop_forming else rows
+        rows = call_rows(start=minute - CALL_N * 60)                 # after: that row is closed, a new one forms
+        if after_edit:
+            after_edit(rows[-1])
+        rows.append(dict(rows[-1], from_time=minute))
+        return rows
+
+    @staticmethod
+    def make_red(row):
+        row["close"] = row["open"] - 0.0001
+        row["low"] = min(row["low"], row["close"])
+
+
+def live_args(tmp, **kw):
+    d = dict(catalogue="turbo", cycles=1, limit=150, max_runtime=10_000.0, output_dir=Path(tmp), concurrency=8,
+             lead=4.0)
+    d.update(kw)
+    return SimpleNamespace(**d)
+
+
+class PreCloseTests(unittest.TestCase):
+    CAT = {76: {"ticker": "EURUSD-OTC", "is_open": True}}
+
+    def run_live(self, handler, cycles=1, **kw):
+        clock = Clock(T0 + 400 * 60 + 10)
+        broker = FakeMultiBroker(self.CAT, {76: lambda: handler(clock)})
+        tmp = tempfile.mkdtemp()
+        with self.assertLogs("iq_otc_trend_rider", level="INFO") as cm:
+            code = asyncio.run(m.run_live(live_args(tmp, cycles=cycles, **kw),
+                                          client_factory=lambda: m.ReadOnlyIQ(broker), clock=clock,
+                                          sleeper=clock.sleep))
+        summary = json.loads((Path(tmp) / "live_summary.json").read_text())
+        return code, summary, "\n".join(cm.output), Path(tmp), broker
+
+    def test_signal_seen_before_the_close_and_confirmed_after(self):
+        code, s, logs, tmp, broker = self.run_live(lambda c: LiveHarness.rows(c))
+        self.assertEqual(code, 0)
+        self.assertEqual((s["provisional"]["signals"], s["provisional"]["confirmed"], s["provisional"]["changed"]),
+                         (1, 1, 0))
+        self.assertEqual(s["provisional"]["final_only_not_traded"], 0)
+        self.assertIn("PROVISIONAL_SIGNAL", logs)
+        self.assertEqual(broker.fetched, [76, 76])                    # one pre-close and one confirmation fetch
+        self.assertEqual(broker.order_calls, 0)
+        self.assertIn("CONFIRMED", (tmp / "provisional_signals.csv").read_text())
+
+    def test_signal_that_disappears_at_the_close_is_marked_changed(self):
+        code, s, logs, tmp, _ = self.run_live(lambda c: LiveHarness.rows(c, after_edit=LiveHarness.make_red))
+        self.assertEqual((s["provisional"]["signals"], s["provisional"]["changed"], s["provisional"]["confirmed"]),
+                         (1, 1, 0))
+        self.assertIn("status=CHANGED", logs)
+
+    def test_signal_visible_only_after_the_close_is_not_traded(self):
+        code, s, logs, tmp, _ = self.run_live(lambda c: LiveHarness.rows(c, before_edit=LiveHarness.make_red))
+        self.assertEqual(s["provisional"]["signals"], 0)
+        self.assertEqual(s["provisional"]["final_only_not_traded"], 1)
+        self.assertIn("FINAL_ONLY", logs)
+
+    def test_never_acts_when_the_forming_candle_is_missing(self):
+        code, s, logs, tmp, _ = self.run_live(lambda c: LiveHarness.rows(c, drop_forming=True))
+        self.assertEqual(s["provisional"]["signals"], 0)
+        self.assertEqual(s["failures_by_category"].get("NOT_CURRENT"), 1)
+
+    def test_slow_pass_never_produces_a_late_entry(self):
+        def slow(clock):
+            before = clock.t % 60 > 30
+            rows = LiveHarness.rows(clock)
+            if before:
+                clock.t = (int(clock.t // 60) + 1) * 60 + 0.5          # the answer arrives after the open
+            return rows
+        code, s, logs, tmp, _ = self.run_live(slow)
+        self.assertEqual(s["provisional"]["signals"], 0)
+        self.assertEqual(s["failures_by_category"].get("LATE_AFTER_OPEN"), 1)
+
+    def test_read_only_preclose_scan_cannot_order(self):
+        code, s, logs, tmp, broker = self.run_live(lambda c: LiveHarness.rows(c), cycles=3)
+        self.assertEqual((broker.order_calls, s["order_count"]), (0, 0))
+        self.assertEqual(s["cycles_ok"], 3)
+
+    # ------------- demo-trade entering at the open
+    def run_trade(self, cycles, max_orders, pace=True, emit_events=False, **kw):
+        clock = Clock(T0 + 400 * 60 + 10)
+        client = FakeDemoClient(handlers={76: lambda: LiveHarness.rows(clock)})
+        waits = []
+
+        async def order_sleeper(sec):
+            waits.append(sec)
+        if emit_events:
+            original = client.buy_blitz
+
+            async def buy_and_emit(active_id, direction, amount, duration):
+                await original(active_id, direction, amount, duration)
+                boundary = (int(clock.t // 60)) * 60
+                client.dispatcher.emit("position-changed", {"msg": {"external_id": 7, "open_time": boundary * 1000 + 250,
+                                                                     "status": "closed"}})
+                return {"status": "closed", "result": "win", "pnl": 0.84, "order_id": 7}
+            client.buy_blitz = buy_and_emit
+        tmp = Path(tempfile.mkdtemp())
+        args = live_args(tmp, cycles=cycles, max_orders=max_orders, pace=pace, timing="preclose", **kw)
+        with self.assertLogs("iq_otc_trend_rider", level="INFO") as cm:
+            code = asyncio.run(m.run_demo_trade(args, client_factory=lambda: m.DemoGateway(client, max_orders),
+                                                clock=clock, sleeper=clock.sleep, order_sleeper=order_sleeper))
+        orders = json.loads((tmp / "demo_orders.json").read_text())
+        return code, client, orders, waits, "\n".join(cm.output), tmp
+
+    def test_order_is_timed_to_the_next_open_on_the_practice_balance(self):
+        code, client, orders, waits, logs, tmp = self.run_trade(1, 1)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(client.orders), 1)
+        self.assertEqual(client.orders[0]["balance_at_send"], FakeDemoClient.PRACTICE)
+        self.assertEqual(orders[0]["entry_boundary_epoch"], T0 + 401 * 60)
+        # the pass runs at boundary - 4 s, the order waits until boundary - 0.3 s
+        self.assertEqual(len(waits), 1)
+        self.assertAlmostEqual(waits[0], 4.0 - m.ENTRY_SEND_LEAD_SECONDS, places=2)
+
+    def test_entry_delay_after_the_open_is_measured_from_the_brokers_open_time(self):
+        code, client, orders, waits, logs, tmp = self.run_trade(1, 1, emit_events=True)
+        self.assertIn("entry_delay_after_open_s", orders[0])
+        self.assertLess(abs(orders[0]["entry_delay_after_open_s"]), 61)
+
+    def test_orders_are_spread_over_the_run(self):
+        code, client, orders, waits, logs, tmp = self.run_trade(cycles=10, max_orders=2)
+        self.assertEqual(len(client.orders), 2)
+        gap = orders[1]["entry_boundary_epoch"] - orders[0]["entry_boundary_epoch"]
+        self.assertGreaterEqual(gap, 300)                              # 10 minutes / 2 orders
+        self.assertIn("reason=pacing", logs)
+
+    def test_without_pacing_orders_go_out_on_consecutive_minutes(self):
+        code, client, orders, waits, logs, tmp = self.run_trade(cycles=10, max_orders=3, pace=False)
+        self.assertEqual(len(client.orders), 3)
+        stamps = [o["entry_boundary_epoch"] for o in orders]
+        self.assertEqual([b - a for a, b in zip(stamps, stamps[1:])], [60, 60])
+
+    def test_many_orders_allowed_up_to_the_hard_cap(self):
+        self.assertEqual(m.DEMO_HARD_CAP_ORDERS, 60)
+        code, client, orders, waits, logs, tmp = self.run_trade(cycles=8, max_orders=60, pace=False)
+        self.assertEqual(len(client.orders), 8)                        # one per minute of data, none refused
+
+    def test_open_order_limit(self):
+        client = FakeDemoClient(order_delay=0.2)
+        gw = m.DemoGateway(client, 60)
+        old = m.DEMO_MAX_OPEN_ORDERS
+        m.DEMO_MAX_OPEN_ORDERS = 1
+
+        async def go():
+            await gw.select_practice()
+            first = asyncio.ensure_future(gw.place_demo_order(76, "CALL", 1.0, 60))
+            await asyncio.sleep(0.02)
+            with self.assertRaisesRegex(m.DemoGuardError, "waiting"):
+                await gw.place_demo_order(76, "PUT", 1.0, 60)
+            await first
+            await gw.place_demo_order(76, "PUT", 1.0, 60)             # free again once the first finished
+        try:
+            asyncio.run(go())
+        finally:
+            m.DEMO_MAX_OPEN_ORDERS = old
+        self.assertEqual(len(client.orders), 2)
+
+
+class TimingCliTests(unittest.TestCase):
+    def test_timing_defaults_and_validation(self):
+        seen = {}
+        orig = (m.run_live, m.run_scan, m.run_demo_trade)
+
+        async def spy_live(a, *x, **k):
+            seen["live"] = (a.timing, a.concurrency, a.lead)
+            return 0
+
+        async def spy_scan(a, *x, **k):
+            seen["scan"] = a.timing
+            return 0
+
+        async def spy_trade(a, *x, **k):
+            seen["trade"] = (a.timing, a.pace, a.max_orders)
+            return 0
+        m.run_live, m.run_scan, m.run_demo_trade = spy_live, spy_scan, spy_trade
+        try:
+            out = ["--output-dir", tempfile.mkdtemp()]
+            m.main(["--mode", "scan"] + out)
+            m.main(["--mode", "scan", "--timing", "preclose"] + out)
+            m.main(["--mode", "demo-trade", "--confirm-demo-only", m.DEMO_CONFIRM_PHRASE, "--max-orders", "50"] + out)
+            for bad in (["--concurrency", "0"], ["--concurrency", "99"], ["--lead", "1"], ["--lead", "99"]):
+                with self.assertRaises(SystemExit):
+                    m.main(["--mode", "scan"] + bad + out)
+        finally:
+            m.run_live, m.run_scan, m.run_demo_trade = orig
+        self.assertEqual(seen["scan"], "closed")
+        self.assertEqual(seen["live"], ("preclose", 8, 4.0))
+        self.assertEqual(seen["trade"], ("preclose", True, 50))
+
+
 # ---------------------------------------------------------------- safety
 FORBIDDEN = re.compile(r"(^|_)(buy|sell|place_order|open_position|execute_order|recovery|martingale|"
                        r"stake_escalat\w*|buy_blitz|buy_digital)($|_)", re.I)
@@ -1928,8 +2380,8 @@ class SafetyTests(unittest.TestCase):
 
     def test_read_only_modes_never_reference_the_demo_gateway(self):
         tree = self._tree()
-        read_only = {"run_poll", "run_history", "run_account", "run_scan", "default_client_factory",
-                     "inspect_api", "replay_pairs"}
+        read_only = {"run_poll", "run_history", "run_account", "run_scan", "run_live", "fetch_pairs",
+                     "default_client_factory", "inspect_api", "replay_pairs"}
         seen = set()
         for fn in ast.walk(tree):
             if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name in read_only:
@@ -1949,7 +2401,7 @@ class SafetyTests(unittest.TestCase):
                 with self.assertRaises(SystemExit, msg=(mode, bad)):
                     m.main(["--mode", mode, "--output-dir", tempfile.mkdtemp()] + bad)
         with self.assertRaises(SystemExit):
-            m.main(["--mode", "demo-trade", "--confirm-demo-only", m.DEMO_CONFIRM_PHRASE, "--max-orders", "6",
+            m.main(["--mode", "demo-trade", "--confirm-demo-only", m.DEMO_CONFIRM_PHRASE, "--max-orders", "61",
                     "--output-dir", tempfile.mkdtemp()])
         # right phrase but no credentials: stops at configuration (exit 2), never reaching a broker
         self.assertEqual(m.main(["--mode", "demo-check", "--confirm-demo-only", m.DEMO_CONFIRM_PHRASE,

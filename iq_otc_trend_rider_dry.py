@@ -11,7 +11,7 @@ SAFETY CONTRACT
   * place_demo_order refuses unless, at that moment, the client's active balance is verified to be the
     PRACTICE (demo) balance. If that cannot be verified, nothing is sent. A real account can never be
     used, by design and by test.
-  * Stake is fixed at STAKE (never changed, no Martingale); orders per run are capped (hard cap 5).
+  * Stake is fixed at STAKE (never changed, no Martingale); orders per run are capped (hard cap 60, at most 10 waiting for a result at once).
 
 Modes
   inspect  record the installed myiq API (signatures, Candle fields). No login.
@@ -61,14 +61,17 @@ PUT_RSI = (30.0, 50.0)
 ADX_RISE_MIN = 2                  # rising in >= 2 of the last 3 comparisons
 REQUIRE_ADX_RISING = True         # from the original brief; absent from the user's later list (see report)
 ADX_PREFERRED = 25.0              # recorded on each signal; NOT a filter
-EMA_SLOPE_LOOKBACK = 3            # "both EMAs pointing" = value now vs value 3 candles ago
-RSI_DEAD_ZONE = 2.0               # "no trade: RSI around 50" = |RSI - 50| < 2
-PULLBACK_ATR_MULT = 0.5           # pullback: candle reaches within 0.5 x ATR14 of EMA20 ...
-CHOP_LOOKBACK = 10                # "candles crossing EMA20 repeatedly": closes changing side
+REQUIRE_EMA_POINTING = False      # DISABLED by the user (2026-12-23): both EMAs pointing in the trade direction
+EMA_SLOPE_LOOKBACK = 3            # (only used when REQUIRE_EMA_POINTING is on)
+RSI_DEAD_ZONE = 0.0               # DISABLED by the user: 0 = no dead zone around RSI 50
+REQUIRE_PULLBACK = False          # DISABLED by the user: pullback towards EMA20
+PULLBACK_ATR_MULT = 0.5           # (only used when REQUIRE_PULLBACK is on)
+REQUIRE_CHOP_FILTER = False       # DISABLED by the user: candles crossing EMA20 repeatedly
+CHOP_LOOKBACK = 10                # (only used when REQUIRE_CHOP_FILTER is on)
 CHOP_MAX_CROSSES = 2              # of EMA20 within the last 10 candles; more than 2 = choppy
-REQUIRE_TREND_STRENGTH = True     # extra confirmation A: EMA20/EMA50 must be clearly apart
+REQUIRE_TREND_STRENGTH = False    # OFF (my addition, not in the user's rules): EMA20/EMA50 clearly apart
 TREND_GAP_ATR_MULT = 0.5          # |EMA20 - EMA50| >= 0.5 x ATR14
-REQUIRE_FOLLOW_THROUGH = True     # extra confirmation C: the candle AFTER the hammer must confirm
+REQUIRE_FOLLOW_THROUGH = False    # OFF: waiting a candle contradicts 'enter at the open of the next candle'
 SETTLE_HORIZONS = (1, 2, 3)       # forward ledger also scores 1, 2 and 3 minute expiries
 
 # Rejection candle = HAMMER shape (user definition: "small body, long wick").
@@ -79,7 +82,7 @@ REJ_MAX_BODY_FRAC = 1.0 / 3.0        # body <= 1/3 of the candle range ("small b
 REJ_WICK_BODY_MULT = 2.0             # long wick >= 2 x body
 REJ_MIN_WICK_RANGE_FRAC = 0.60       # long wick >= 60% of the candle range
 REJ_MAX_OPPOSITE_WICK_FRAC = 0.20    # opposite wick <= 20% of range ("little or no")
-REJ_REQUIRE_CLOSE_DIRECTION = True   # green candle for CALL, red candle for PUT (user's rules)
+REJ_REQUIRE_CLOSE_DIRECTION = False  # user 2026-12-23: any colour is fine for the hammer shape
 
 # Data-quality constants
 MIN_CONTIGUOUS_CANDLES = 100      # warm-up: EMA50 + ADX14 need convergence room
@@ -113,13 +116,20 @@ NAN = float("nan")
 PRACTICE_BALANCE_TYPE = 4           # myiq README: 1 = real, 4 = practice
 DEMO_CONFIRM_PHRASE = "YES-DEMO-ONLY"
 DEMO_MODES = ("demo-check", "demo-test", "demo-trade")
-DEMO_HARD_CAP_ORDERS = 5            # no setting can exceed this per run
+DEMO_HARD_CAP_ORDERS = 60           # no setting can exceed this per run (raised from 5 at the user's request)
+DEMO_MAX_OPEN_ORDERS = 10           # never more than this many demo orders waiting for a result at once
 DEMO_MAX_STAKE = STAKE              # the gateway refuses any other amount
 DEMO_DURATION_SECONDS = EXPIRY_SECONDS
 DEMO_SWITCH_POLLS = 50              # wait up to ~10 s for the switch to show
 DEMO_SWITCH_POLL_INTERVAL = 0.2
 DEMO_RESULT_TIMEOUT = DEMO_DURATION_SECONDS + 60   # the library's order call waits for the RESULT (~60 s)
 DEMO_EVENT_GRACE_SECONDS = 5
+# Faster entries (multi-pair fetching + decide on the nearly finished candle)
+DEFAULT_CONCURRENCY = 8             # candle requests in flight at once
+PRECLOSE_LEAD_SECONDS = 4.0         # start fetching this long before the candle closes
+ENTRY_SEND_LEAD_SECONDS = 0.3       # send the order this long before the next candle opens
+PRECLOSE_FETCH_TIMEOUT = 3.0        # a pair that has not answered by then is skipped for this minute
+FINAL_CHECK_DELAY_SECONDS = 3.0     # re-check on the CLOSED candle this long after it closed
 DEMO_EVENT_NAMES = ("order-created", "position-changed")
 
 
@@ -203,12 +213,15 @@ class Snapshot:
     ema50_prev: float = NAN
     atr14: float = NAN
     chop_crosses: int = 0         # closes changing side of EMA20 in the last CHOP_LOOKBACK candles
+    prev1: Optional[tuple] = None  # (open, high, low, close) of the candle before this one
+    prev2: Optional[tuple] = None  # ... and the one before that
 
 
 @dataclass(frozen=True)
 class Decision:
     direction: Optional[str]     # "CALL" / "PUT" / None
     reason: str                  # "SIGNAL" or the first failed condition
+    pattern: str = ""            # which rejection pattern(s) fired, e.g. "HAMMER+ENGULFING"
 
 
 @dataclass(frozen=True)
@@ -231,6 +244,7 @@ class Signal:
     price_at_signal: Optional[float] = None   # latest price of the forming candle when the signal was seen
     signal_delay_s: Optional[float] = None    # seconds after the signal candle closed
     adx_above_preferred_25: bool = False
+    pattern: str = ""
     note: str = "DRY_SIGNAL_ONLY_NO_ORDER"
 
 
@@ -793,20 +807,80 @@ def rejection_candle(row: Any, direction: str) -> bool:
             and other_wick <= span * REJ_MAX_OPPOSITE_WICK_FRAC)
 
 
+# Rejection-candle FAMILY (user, 2026-12-23: "any colour with the hammer shape, add engulfing, doji, etc.").
+# Each pattern needs a few thresholds to be defined at all; they are the minimum textbook values and are
+# NOT from the user's rules (see report). Dragonfly / gravestone doji are hammer shapes with ~zero body and are
+# covered by HAMMER; a plain doji has no direction and is not a rejection of one side, so it is not included.
+PATTERN_STRONG_BODY_FRAC = 0.5    # a "long" candle body is >= 50% of its range (piercing / star first candle)
+PATTERN_STAR_BODY_FRAC = 0.3      # the small middle candle of a star has a body <= 30% of its range
+PATTERN_TWEEZER_TOL_FRAC = 0.1    # tweezer extremes within 10% of the larger candle range
+BULLISH_NAMES = {"HAMMER": "HAMMER", "ENGULFING": "BULLISH_ENGULFING", "PIERCING": "PIERCING_LINE",
+                 "TWEEZER": "TWEEZER_BOTTOM", "STAR": "MORNING_STAR"}
+BEARISH_NAMES = {"HAMMER": "INVERTED_HAMMER", "ENGULFING": "BEARISH_ENGULFING", "PIERCING": "DARK_CLOUD_COVER",
+                 "TWEEZER": "TWEEZER_TOP", "STAR": "EVENING_STAR"}
+
+
+def _mirror(c: tuple) -> tuple:
+    """Flip a candle upside down so every bearish pattern can be tested as a bullish one."""
+    o, h, l, cl = c
+    return (-o, -l, -h, -cl)
+
+
+def _bullish_keys(cur: tuple, p1: Optional[tuple], p2: Optional[tuple]) -> list:
+    o, h, l, c = cur
+    keys = []
+    if rejection_candle({"open": o, "high": h, "low": l, "close": c}, "CALL"):
+        keys.append("HAMMER")
+    if p1 is not None:
+        o1, h1, l1, c1 = p1
+        prev_red, now_green = c1 < o1, c > o
+        if prev_red and now_green:
+            if o <= c1 and c >= o1 and (c - o) > (o1 - c1):
+                keys.append("ENGULFING")
+            if (h1 > l1 and (o1 - c1) >= PATTERN_STRONG_BODY_FRAC * (h1 - l1) and o <= c1
+                    and (o1 + c1) / 2 < c < o1):
+                keys.append("PIERCING")
+            widest = max(h - l, h1 - l1)
+            if widest > 0 and abs(l - l1) <= PATTERN_TWEEZER_TOL_FRAC * widest:
+                keys.append("TWEEZER")
+        if p2 is not None and now_green:
+            o2, h2, l2, c2 = p2
+            if (c2 < o2 and h2 > l2 and (o2 - c2) >= PATTERN_STRONG_BODY_FRAC * (h2 - l2)
+                    and h1 > l1 and abs(c1 - o1) <= PATTERN_STAR_BODY_FRAC * (h1 - l1)
+                    and c > (o2 + c2) / 2):
+                keys.append("STAR")
+    return keys
+
+
+def rejection_patterns(direction: str, cur: tuple, p1: Optional[tuple] = None, p2: Optional[tuple] = None) -> list:
+    """Names of every rejection pattern the newest candle completes for `direction` (empty = none)."""
+    if direction == "CALL":
+        return [BULLISH_NAMES[k] for k in _bullish_keys(cur, p1, p2)]
+    if direction == "PUT":
+        m1 = _mirror(p1) if p1 is not None else None
+        m2 = _mirror(p2) if p2 is not None else None
+        return [BEARISH_NAMES[k] for k in _bullish_keys(_mirror(cur), m1, m2)]
+    return []
+
+
 def decide(s: Snapshot) -> Decision:
     """Apply every mandatory condition; report the first one that fails."""
-    needed = [s.ema20, s.ema50, s.ema20_prev, s.ema50_prev, s.rsi14, s.plus_di, s.minus_di, s.atr14,
-              *s.adx_hist]
+    needed = [s.ema20, s.ema50, s.rsi14, s.plus_di, s.minus_di, *s.adx_hist]
+    if REQUIRE_EMA_POINTING or REQUIRE_TREND_STRENGTH:
+        needed += [s.ema20_prev, s.ema50_prev, s.atr14]
+    if REQUIRE_PULLBACK:
+        needed.append(s.atr14)
     if len(s.adx_hist) != 4 or any(math.isnan(v) for v in needed):
         return Decision(None, "INSUFFICIENT_HISTORY")
     if s.ema20 == s.ema50:
         return Decision(None, "NO_TREND")
     up = s.ema20 > s.ema50
     direction = "CALL" if up else "PUT"
-    slopes_ok = (s.ema20 > s.ema20_prev and s.ema50 > s.ema50_prev) if up else \
-        (s.ema20 < s.ema20_prev and s.ema50 < s.ema50_prev)
-    if not slopes_ok:
-        return Decision(None, "EMA_NOT_POINTING")
+    if REQUIRE_EMA_POINTING:
+        slopes_ok = (s.ema20 > s.ema20_prev and s.ema50 > s.ema50_prev) if up else \
+            (s.ema20 < s.ema20_prev and s.ema50 < s.ema50_prev)
+        if not slopes_ok:
+            return Decision(None, "EMA_NOT_POINTING")
     if REQUIRE_TREND_STRENGTH and abs(s.ema20 - s.ema50) < TREND_GAP_ATR_MULT * s.atr14:
         return Decision(None, "TREND_TOO_WEAK")
     if s.adx_hist[-1] < ADX_MIN:
@@ -815,7 +889,7 @@ def decide(s: Snapshot) -> Decision:
         rises = sum(1 for a, b in zip(s.adx_hist, s.adx_hist[1:]) if b > a)
         if rises < ADX_RISE_MIN:
             return Decision(None, "ADX_NOT_RISING")
-    if abs(s.rsi14 - 50.0) < RSI_DEAD_ZONE:
+    if RSI_DEAD_ZONE > 0 and abs(s.rsi14 - 50.0) < RSI_DEAD_ZONE:
         return Decision(None, "RSI_NEAR_50")
     lo, hi = CALL_RSI if up else PUT_RSI
     if not lo <= s.rsi14 <= hi:
@@ -823,17 +897,22 @@ def decide(s: Snapshot) -> Decision:
     di_ok = s.plus_di > s.minus_di if up else s.minus_di > s.plus_di
     if not di_ok:
         return Decision(None, "DI_DISAGREES")
-    if s.chop_crosses > CHOP_MAX_CROSSES:
+    if REQUIRE_CHOP_FILTER and s.chop_crosses > CHOP_MAX_CROSSES:
         return Decision(None, "CHOPPY_EMA20")
-    reach = PULLBACK_ATR_MULT * s.atr14
-    pulled_back = (s.low <= s.ema20 + reach and s.close >= s.ema20) if up else \
-        (s.high >= s.ema20 - reach and s.close <= s.ema20)
-    if not pulled_back:
-        return Decision(None, "NO_PULLBACK")
-    candle = {"open": s.open, "high": s.high, "low": s.low, "close": s.close}
-    if not rejection_candle(candle, direction):
+    if REQUIRE_PULLBACK:
+        reach = PULLBACK_ATR_MULT * s.atr14
+        pulled_back = (s.low <= s.ema20 + reach and s.close >= s.ema20) if up else \
+            (s.high >= s.ema20 - reach and s.close <= s.ema20)
+        if not pulled_back:
+            return Decision(None, "NO_PULLBACK")
+    patterns = rejection_patterns(direction, (s.open, s.high, s.low, s.close), s.prev1, s.prev2)
+    if not patterns:
         return Decision(None, "NO_REJECTION_CANDLE")
-    return Decision(direction, "SIGNAL")
+    return Decision(direction, "SIGNAL", "+".join(patterns))
+
+
+def _ohlc(c: Candle) -> tuple:
+    return (c.open, c.high, c.low, c.close)
 
 
 def snapshot_at(candles: list, ind: dict, i: int) -> Snapshot:
@@ -845,7 +924,8 @@ def snapshot_at(candles: list, ind: dict, i: int) -> Snapshot:
     return Snapshot(c.ts, c.open, c.high, c.low, c.close,
                     ind["ema20"][i], ind["ema50"][i], ind["rsi14"][i],
                     hist, ind["plus_di"][i], ind["minus_di"][i],
-                    e20p, e50p, ind["atr14"][i], ema20_crosses(candles, ind["ema20"], i))
+                    e20p, e50p, ind["atr14"][i], ema20_crosses(candles, ind["ema20"], i),
+                    _ohlc(candles[i - 1]) if i >= 1 else None, _ohlc(candles[i - 2]) if i >= 2 else None)
 
 
 def evaluate(candles: list, ind: dict, i: int) -> tuple:
@@ -871,7 +951,8 @@ def evaluate(candles: list, ind: dict, i: int) -> tuple:
 
 
 def make_signal(pair: str, candle: Candle, s: Snapshot, direction: str,
-                price_at_signal: Optional[float] = None, delay_s: Optional[float] = None) -> Signal:
+                price_at_signal: Optional[float] = None, delay_s: Optional[float] = None,
+                pattern: str = "") -> Signal:
     close_ts = candle.ts + TIMEFRAME_SECONDS
     return Signal(
         pair=pair, candle_open_utc=iso_utc(candle.ts), candle_close_utc=iso_utc(close_ts),
@@ -880,7 +961,7 @@ def make_signal(pair: str, candle: Candle, s: Snapshot, direction: str,
         sim_entry_utc=iso_utc(close_ts), sim_expiry_utc=iso_utc(close_ts + EXPIRY_SECONDS),
         stake_usd=STAKE, payout_rate=PAYOUT, price_at_signal=price_at_signal,
         signal_delay_s=None if delay_s is None else round(delay_s, 1),
-        adx_above_preferred_25=s.adx_hist[-1] > ADX_PREFERRED)
+        adx_above_preferred_25=s.adx_hist[-1] > ADX_PREFERRED, pattern=pattern)
 
 
 # --------------------------------------------------------------------------
@@ -933,7 +1014,7 @@ def process_cycle(raw: Any, now: float, pair: str, state: PairState,
     nxt = next((c for c in candles if c.ts == last.ts + TIMEFRAME_SECONDS), None)
     price_now = nxt.close if nxt is not None else None
     sig = make_signal(pair, last, snap, decision.direction, price_now,
-                      now - (last.ts + TIMEFRAME_SECONDS))
+                      now - (last.ts + TIMEFRAME_SECONDS), decision.pattern)
     return CycleResult("SIGNAL", "SIGNAL", sig, info)
 
 
@@ -1209,6 +1290,51 @@ def redact_event(obj: Any, depth: int = 0) -> Any:
         return f"<{type(obj).__name__}>"
 
 
+def _event_option_id(ev: Any) -> Optional[int]:
+    """Broker option id carried by a captured (redacted) position/order event, if any."""
+    msg = ev.get("msg") if isinstance(ev, Mapping) else None
+    if not isinstance(msg, Mapping):
+        return None
+    oid = msg.get("external_id")
+    if isinstance(oid, int) and not isinstance(oid, bool):
+        return oid
+    raw = msg.get("raw_event")
+    if isinstance(raw, Mapping):
+        for inner in raw.values():
+            if isinstance(inner, Mapping) and isinstance(inner.get("option_id"), int):
+                return inner["option_id"]
+    return None
+
+
+def order_facts_from_events(events: list, order_id: Any) -> dict:
+    """What the broker itself recorded for one order: payout, entry/exit quotes, timing, close reason.
+
+    Built from the live event shape (position-changed with msg.raw_event.binary_options_option_changed1).
+    """
+    facts: dict = {}
+    for ev in events:
+        msg = ev.get("msg") if isinstance(ev, Mapping) else None
+        if not isinstance(msg, Mapping) or _event_option_id(ev) != order_id:
+            continue
+        raw_event = msg.get("raw_event")
+        raw = next((v for v in raw_event.values() if isinstance(v, Mapping)), {}) if isinstance(raw_event, Mapping) else {}
+        pp = raw.get("profit_percent")
+        if isinstance(pp, (int, float)) and not isinstance(pp, bool):
+            facts["payout_percent"] = pp - 100
+        if raw.get("expiration_size") is not None:
+            facts["expiration_seconds"] = raw["expiration_size"]
+        facts["rollover_params_present"] = bool(facts.get("rollover_params_present")) or ("rollover_params" in raw)
+        for src, dst in (("open_quote", "open_quote"), ("close_quote", "close_quote"),
+                         ("close_reason", "close_reason"), ("open_time", "open_time_ms"),
+                         ("close_time", "close_time_ms"), ("status", "status")):
+            if msg.get(src) is not None:
+                facts[dst] = msg[src]
+    oq, cq = facts.get("open_quote"), facts.get("close_quote")
+    if isinstance(oq, (int, float)) and isinstance(cq, (int, float)) and oq:
+        facts["price_move_pct"] = round((cq - oq) / oq * 100.0, 4)
+    return facts
+
+
 _RESULT_WIN, _RESULT_LOSS, _RESULT_TIE = {"win", "won"}, {"loss", "loose", "lose", "lost"}, {"equal", "draw", "tie", "refund"}
 
 
@@ -1259,16 +1385,17 @@ class DemoGateway(ReadOnlyIQ):
 
     Everything order-related in this program lives in this class. The guard is fail-closed.
     """
-    __slots__ = ("practice_id", "orders_sent", "max_orders", "events")
+    __slots__ = ("practice_id", "orders_sent", "max_orders", "events", "option_ids", "halted", "open_orders")
 
     def __init__(self, client: Any, max_orders: int = 1):
         ReadOnlyIQ.__init__(self, client)
         cap = max(0, min(int(max_orders), DEMO_HARD_CAP_ORDERS))
-        for key, value in (("practice_id", None), ("orders_sent", 0), ("max_orders", cap), ("events", [])):
+        for key, value in (("practice_id", None), ("orders_sent", 0), ("max_orders", cap), ("events", []),
+                           ("option_ids", set()), ("halted", None), ("open_orders", 0)):
             object.__setattr__(self, key, value)
 
     def __setattr__(self, name: str, value: Any):
-        if name in ("practice_id", "orders_sent"):
+        if name in ("practice_id", "orders_sent", "halted", "open_orders"):
             object.__setattr__(self, name, value)
         else:
             raise AttributeError(f"DemoGateway does not allow setting {name!r}")
@@ -1312,11 +1439,23 @@ class DemoGateway(ReadOnlyIQ):
         return True
 
     def _on_event(self, msg: Any) -> None:
+        event = redact_event(msg)
         if len(self.events) < 200:
-            self.events.append(redact_event(msg))
+            self.events.append(event)
+        oid = _event_option_id(event)
+        if oid is not None:
+            self.option_ids.add(oid)
+            # The broker's order record carries rollover settings (stake multiplier). If it ever reports
+            # MORE options than we ordered, something re-opened trades: stop ordering immediately.
+            if len(self.option_ids) > self.orders_sent and self.halted is None:
+                self.halted = (f"broker reported {len(self.option_ids)} options for {self.orders_sent} "
+                               f"order(s): possible rollover / automatic repeat")
+                LOG.error("DEMO_HALT %s", self.halted)
 
     async def place_demo_order(self, active_id: int, direction: str, amount: float, duration: int) -> dict:
         """The ONLY order-sending code in this program."""
+        if self.halted:
+            raise DemoGuardError(f"halted: {self.halted}")
         if direction not in ("CALL", "PUT"):
             raise DemoGuardError(f"unsupported direction {direction!r}")
         if amount != DEMO_MAX_STAKE:
@@ -1327,13 +1466,19 @@ class DemoGateway(ReadOnlyIQ):
             raise DemoGuardError("invalid active id")
         if self.orders_sent >= self.max_orders:
             raise DemoGuardError(f"order cap reached ({self.max_orders})")
+        if self.open_orders >= DEMO_MAX_OPEN_ORDERS:
+            raise DemoGuardError(f"too many orders waiting for a result ({DEMO_MAX_OPEN_ORDERS})")
         self.verify_practice_active()
         self.orders_sent = self.orders_sent + 1          # count BEFORE sending: a failed send still uses a slot
-        result = self._c.buy_blitz(active_id=active_id, direction=direction.lower(), amount=amount,
-                                   duration=duration)
-        if inspect.isawaitable(result):
-            # The library's order call returns only when the RESULT arrives (about `duration` seconds).
-            result = await asyncio.wait_for(result, timeout=DEMO_RESULT_TIMEOUT)
+        self.open_orders = self.open_orders + 1
+        try:
+            result = self._c.buy_blitz(active_id=active_id, direction=direction.lower(), amount=amount,
+                                       duration=duration)
+            if inspect.isawaitable(result):
+                # The library's order call returns only when the RESULT arrives (about `duration` seconds).
+                result = await asyncio.wait_for(result, timeout=DEMO_RESULT_TIMEOUT)
+        finally:
+            self.open_orders = self.open_orders - 1
         self.verify_practice_active()                    # still practice after the call
         return {"sent": True, "return_type": type(result).__name__, "orders_sent": self.orders_sent,
                 "result": redact_event(result)}
@@ -1665,6 +1810,247 @@ async def run_account(args: Any, client_factory: Optional[Callable[[], Any]] = N
         LOG.info("ACCOUNT CHECK COMPLETE order_count=0")
 
 
+async def run_live(args: Any, client_factory: Optional[Callable[[], Any]] = None,
+                   clock: Callable[[], float] = time.time,
+                   sleeper: Callable[[float], Any] = asyncio.sleep,
+                   after_connect: Optional[Callable[[Any], Any]] = None,
+                   on_signal: Optional[Callable[..., Any]] = None,
+                   on_finish: Optional[Callable[[Any], Any]] = None) -> int:
+    """Faster entries: decide on the NEARLY finished candle, act at the open of the next one.
+
+    Each minute: (A) a few seconds before the close, fetch every pair at once and evaluate the forming
+    candle as if it had closed (PROVISIONAL); a signal is handed to on_signal so it can act at the open.
+    (B) a few seconds after the close, fetch again and re-evaluate the really closed candle: each
+    provisional signal is marked CONFIRMED or CHANGED, so the price of the speed is measured.
+    Read-only unless on_signal (supplied only by demo-trade) places demo orders.
+    """
+    email, password = os.getenv("IQ_EMAIL"), os.getenv("IQ_PASS")
+    secrets = (email, password)
+    if client_factory is None:
+        if not email or not password:
+            raise RuntimeError("IQ_EMAIL and IQ_PASS secrets are required for live modes")
+        client_factory = default_client_factory(email, password)
+    out_dir: Path = args.output_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    conc = vars(args).get("concurrency", DEFAULT_CONCURRENCY)
+    lead = vars(args).get("lead", PRECLOSE_LEAD_SECONDS)
+    summary: dict = {"program_version": VERSION, "mode": "live-preclose", "order_count": 0,
+                     "cycles_requested": args.cycles, "cycles_ok": 0, "cycles_failed": 0, "aborted": None,
+                     "concurrency": conc, "lead_seconds": lead, "reconnects": 0, "failures_by_category": {},
+                     "skipped_pairs": {}, "signals": 0,
+                     "provisional": {"signals": 0, "confirmed": 0, "changed": 0, "unchecked": 0,
+                                     "final_only_not_traded": 0},
+                     "pass_seconds_preclose": []}
+    pre_states: dict = {}
+    states: dict = {}
+    pending: list = []
+    ledger: list = []
+    signal_rows: list = []
+    provisional_rows: list = []
+    pairs: list = []
+    client = None
+    started = clock()
+
+    def count_failure(category: str) -> None:
+        summary["failures_by_category"][category] = summary["failures_by_category"].get(category, 0) + 1
+
+    async def refresh() -> None:
+        nonlocal pairs
+        found, skipped = discover_otc_forex(await client.catalogue(args.catalogue))
+        summary["skipped_pairs"] = skipped
+        if not found:
+            raise CatalogueError("No open OTC forex pairs found in the catalogue")
+        pairs = found
+        LOG.info("LIVE_PAIRS open=%d skipped=%d", len(found), len(skipped))
+
+    async def connect() -> None:
+        nonlocal client
+        client = client_factory()
+        try:
+            await client.start()
+        except Exception as exc:
+            client = None
+            raise ConnectionError(f"AUTH_OR_CONNECT_FAIL {type(exc).__name__}: {redact(str(exc), secrets)}") from exc
+        LOG.info("CONNECTED websocket/auth ok (credentials not logged)")
+        if after_connect is not None:
+            await after_connect(client)
+        await refresh()
+
+    async def disconnect() -> None:
+        nonlocal client
+        if client is not None:
+            try:
+                await client.close()
+                LOG.info("CLIENT_CLOSED")
+            except Exception as exc:
+                LOG.warning("CLIENT_CLOSE_FAIL %s", type(exc).__name__)
+            client = None
+
+    exit_code = 1
+    try:
+        try:
+            await connect()
+        except ConnectionError as exc:
+            LOG.error("%s", exc)
+            summary["aborted"] = "AUTH_OR_CONNECT_FAIL"
+            return 1
+        except DemoGuardError as exc:
+            LOG.error("DEMO_GUARD_FAIL %s", exc)
+            summary["aborted"] = "DEMO_GUARD_FAIL"
+            return 1
+        except Exception as exc:  # noqa: BLE001
+            LOG.error("CATALOGUE_FAIL detail=%s: %s", type(exc).__name__, redact(str(exc), secrets))
+            summary["aborted"] = "CATALOGUE_FAIL"
+            return 1
+
+        consecutive = 0
+        for cycle in range(1, args.cycles + 1):
+            if clock() - started > args.max_runtime:
+                LOG.error("WORKFLOW_RUNTIME_LIMIT reached after %d cycles; stopping safely", cycle - 1)
+                summary["aborted"] = "RUNTIME_LIMIT"
+                break
+            boundary = (math.floor(clock() / TIMEFRAME_SECONDS) + 1) * TIMEFRAME_SECONDS
+            if boundary - clock() < lead:
+                boundary += TIMEFRAME_SECONDS          # too late for this candle
+            await sleeper(max(0.0, boundary - lead - clock()))
+
+            # ---- A: pre-close pass
+            t0 = clock()
+            raws = await fetch_pairs(client, list(pairs), args.limit, conc, PRECLOSE_FETCH_TIMEOUT)
+            summary["pass_seconds_preclose"].append(round(clock() - t0, 2))
+            virtual_now = boundary + CLOSE_MARGIN_SECONDS + 0.5   # evaluate the forming candle as closed
+            provisional: dict = {}
+            ok = late = 0
+            for item in list(pairs):
+                pair, active_id = item["pair"], item["active_id"]
+                raw = raws.get(pair)
+                if isinstance(raw, BaseException) or raw is None:
+                    count_failure("TRANSPORT_FAIL")
+                    continue
+                try:
+                    candles = normalize_candles(raw)
+                    if candles[-1].ts != boundary - TIMEFRAME_SECONDS:
+                        count_failure("NOT_CURRENT")    # the forming candle is missing: never act on old data
+                        continue
+                    if clock() >= boundary:
+                        late += 1
+                        continue                        # the open has passed: no late entries
+                    result = process_cycle(raw, virtual_now, pair, pre_states.setdefault(pair, PairState()))
+                except DataError as exc:
+                    count_failure(exc.category)
+                    continue
+                ok += 1
+                if result.status == "SIGNAL":
+                    sig = result.signal
+                    provisional[pair] = sig
+                    summary["provisional"]["signals"] += 1
+                    LOG.info("PROVISIONAL_SIGNAL pair=%s direction=%s pattern=%s entry_at=%s seconds_left=%.1f",
+                             pair, sig.direction, sig.pattern, iso_utc(boundary), boundary - clock())
+                    if on_signal is not None:
+                        try:
+                            await on_signal(client, sig, active_id, boundary)
+                        except Exception as exc:  # noqa: BLE001
+                            LOG.error("DEMO_ORDER_FAIL pair=%s detail=%s: %s", pair, type(exc).__name__,
+                                      redact(str(exc), secrets))
+            await asyncio.sleep(0)          # let any order task start its own countdown to the open
+            if late:
+                count_failure("LATE_AFTER_OPEN")
+                LOG.warning("LATE_AFTER_OPEN pairs=%d skipped (pass too slow for the lead time)", late)
+
+            # ---- B: after the close, confirm on the real closed candle
+            await sleeper(max(0.0, boundary + FINAL_CHECK_DELAY_SECONDS - clock()))
+            finals = await fetch_pairs(client, list(pairs), args.limit, conc)
+            final_dirs: dict = {}
+            for item in list(pairs):
+                pair = item["pair"]
+                raw = finals.get(pair)
+                if isinstance(raw, BaseException) or raw is None:
+                    count_failure("TRANSPORT_FAIL")
+                    continue
+                try:
+                    now = clock()
+                    result = process_cycle(raw, now, pair, states.setdefault(pair, PairState()))
+                except DataError as exc:
+                    count_failure(exc.category)
+                    continue
+                _settle_pending(pending, ledger, pair, raw, now)
+                closed_is_ours = result.info.get("last_closed_open_utc") == iso_utc(boundary - TIMEFRAME_SECONDS)
+                if closed_is_ours:
+                    final_dirs[pair] = result.signal.direction if result.status == "SIGNAL" else None
+                if result.status == "SIGNAL":
+                    sig = result.signal
+                    summary["signals"] += 1
+                    signal_rows.append(asdict(sig))
+                    pending.append({"pair": pair, "ts": int(epoch_seconds(sig.candle_open_utc)),
+                                    "direction": sig.direction, "price": sig.price_at_signal,
+                                    "delay": sig.signal_delay_s})
+                    if pair not in provisional:
+                        summary["provisional"]["final_only_not_traded"] += 1
+                        LOG.info("FINAL_ONLY pair=%s direction=%s (not traded: not seen before the close)",
+                                 pair, sig.direction)
+            for pair, sig in provisional.items():
+                if pair not in final_dirs:
+                    status = "UNCHECKED"
+                    summary["provisional"]["unchecked"] += 1
+                elif final_dirs[pair] == sig.direction:
+                    status = "CONFIRMED"
+                    summary["provisional"]["confirmed"] += 1
+                else:
+                    status = "CHANGED"
+                    summary["provisional"]["changed"] += 1
+                LOG.info("PROVISIONAL_CHECK pair=%s provisional=%s final=%s status=%s", pair, sig.direction,
+                         final_dirs.get(pair), status)
+                provisional_rows.append(dict(asdict(sig), entry_boundary_utc=iso_utc(boundary), final_check=status))
+
+            LOG.info("LIVE_CYCLE n=%d pairs_ok=%d provisional=%d pass_s=%.1f", cycle, ok, len(provisional),
+                     summary["pass_seconds_preclose"][-1])
+            if ok > 0:
+                consecutive = 0
+                summary["cycles_ok"] += 1
+            else:
+                consecutive += 1
+                summary["cycles_failed"] += 1
+                LOG.error("LIVE_CYCLE_FAILED n=%d no pair produced usable data before the close", cycle)
+            if consecutive >= RECONNECT_AFTER_FAILURES and cycle < args.cycles:
+                if summary["reconnects"] >= MAX_RECONNECTS:
+                    LOG.error("RECONNECT_LIMIT reached; aborting safely")
+                    summary["aborted"] = "RECONNECT_LIMIT"
+                    break
+                summary["reconnects"] += 1
+                await disconnect()
+                try:
+                    await connect()
+                    consecutive = 0
+                except Exception as exc:  # noqa: BLE001
+                    LOG.error("RECONNECT_FAIL detail=%s: %s", type(exc).__name__, redact(str(exc), secrets))
+                    summary["aborted"] = "RECONNECT_FAIL"
+                    break
+            elif cycle % SCAN_CATALOGUE_REFRESH_EVERY == 0 and cycle < args.cycles:
+                try:
+                    await refresh()
+                except Exception as exc:  # noqa: BLE001
+                    LOG.error("CATALOGUE_REFRESH_FAIL detail=%s: %s (keeping previous pair list)",
+                              type(exc).__name__, redact(str(exc), secrets))
+        if on_finish is not None and client is not None:
+            try:
+                await on_finish(client)
+            except Exception as exc:  # noqa: BLE001
+                LOG.error("ON_FINISH_FAIL %s: %s", type(exc).__name__, redact(str(exc), secrets))
+        exit_code = 0 if (summary["cycles_ok"] >= 1 and summary["aborted"] is None) else 1
+        return exit_code
+    finally:
+        await disconnect()
+        if signal_rows:
+            write_csv(out_dir / "trend_rider_dry_signals.csv", signal_rows)
+        if provisional_rows:
+            write_csv(out_dir / "provisional_signals.csv", provisional_rows)
+        summary["forward_test"] = summarize_records(ledger)
+        write_csv(out_dir / "scan_forward_ledger.csv", ledger, None if ledger else FORWARD_LEDGER_FIELDS)
+        summary["exit_code"] = exit_code
+        (out_dir / "live_summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+        LOG.info("LIVE_SUMMARY %s", json.dumps({k: v for k, v in summary.items() if k != "pass_seconds_preclose"}))
+
+
 DEMO_TEST_PREFERRED = ("EURUSD_OTC", "GBPUSD_OTC", "AUDUSD_OTC", "USDCHF_OTC", "NZDUSD_OTC", "USDCAD_OTC")
 
 
@@ -1762,6 +2148,10 @@ async def run_demo_test(args: Any, client_factory: Optional[Callable[[], Any]] =
             summary["demo_results"] = summarize_demo_orders([result.get("result")])
             await sleeper(DEMO_EVENT_GRACE_SECONDS)
             summary["events_captured"] = len(gateway.events)
+            inner = result.get("result")
+            if isinstance(inner, Mapping):
+                orders[-1]["facts"] = order_facts_from_events(gateway.events, inner.get("order_id"))
+                summary["order_facts"] = orders[-1]["facts"]
             LOG.info("DEMO_EVENTS captured=%d", len(gateway.events))
             code = 0
         except Exception as exc:  # noqa: BLE001
@@ -1776,6 +2166,7 @@ async def run_demo_test(args: Any, client_factory: Optional[Callable[[], Any]] =
         except Exception as exc:
             LOG.warning("CLIENT_CLOSE_FAIL %s", type(exc).__name__)
         summary["order_count"] = gateway.orders_sent
+        summary["halted"] = gateway.halted
         summary["exit_code"] = code
         _write_demo_files(args.output_dir, summary, gateway, orders)
         LOG.info("DEMO TEST COMPLETE order_count=%s", summary["order_count"])
@@ -1783,7 +2174,8 @@ async def run_demo_test(args: Any, client_factory: Optional[Callable[[], Any]] =
 
 async def run_demo_trade(args: Any, client_factory: Optional[Callable[[], Any]] = None,
                          clock: Callable[[], float] = time.time,
-                         sleeper: Callable[[float], Any] = asyncio.sleep) -> int:
+                         sleeper: Callable[[float], Any] = asyncio.sleep,
+                         order_sleeper: Callable[[float], Any] = asyncio.sleep) -> int:
     """Scan every open OTC forex pair exactly like `scan`, and send a $1 DEMO order for each signal,
     up to args.max_orders per run. Each order runs in the background (the library's order call waits
     for the result, about a minute) so the scan never stalls."""
@@ -1799,8 +2191,17 @@ async def run_demo_trade(args: Any, client_factory: Optional[Callable[[], Any]] 
         holder["gw"] = gw
         LOG.info("DEMO_GUARD_OK practice balance verified active")
 
-    async def _demo_order_task(gw: Any, record: dict, active_id: int) -> None:
+    preclose = vars(args).get("timing", "preclose") != "closed"
+    gap = (args.cycles * TIMEFRAME_SECONDS // max(args.max_orders, 1)) if vars(args).get("pace", True) else 0
+    last_sent: dict = {}
+
+    async def _demo_order_task(gw: Any, record: dict, active_id: int, boundary: Optional[float]) -> None:
         try:
+            if boundary is not None:
+                wait = boundary - ENTRY_SEND_LEAD_SECONDS - clock()
+                if wait > 0:
+                    await order_sleeper(wait)          # send just before the next candle opens
+            record["sent_at_epoch"] = clock()
             res = await gw.place_demo_order(active_id, record["direction"], STAKE, DEMO_DURATION_SECONDS)
             record["status"] = "RESULT_RECEIVED"
             record["result"] = res.get("result")
@@ -1812,20 +2213,30 @@ async def run_demo_trade(args: Any, client_factory: Optional[Callable[[], Any]] 
             record["error"] = f"{type(exc).__name__}: {redact(str(exc), secrets)}"
             LOG.error("DEMO_ORDER_FAIL pair=%s detail=%s", record["pair"], record["error"])
 
-    async def _demo_signal_hook(gw: Any, sig: Signal, active_id: int) -> None:
+    async def _demo_signal_hook(gw: Any, sig: Signal, active_id: int, boundary: Optional[float] = None) -> None:
         now = clock()
         last = last_by_pair.get(sig.pair)
         if len(orders) >= args.max_orders:
             LOG.info("DEMO_ORDER_SKIPPED pair=%s reason=order cap for this run reached", sig.pair)
             return
-        if last is not None and now - last < DEMO_DURATION_SECONDS + 30:
+        previous = last_sent.get("any")
+        if gap and previous is not None and now - previous < gap:
+            LOG.info("DEMO_ORDER_SKIPPED pair=%s reason=pacing (one order per %ds to spread them over the run)",
+                     sig.pair, gap)
+            return
+        if sum(1 for r in orders if r["status"] == "SENDING") >= DEMO_MAX_OPEN_ORDERS:
+            LOG.info("DEMO_ORDER_SKIPPED pair=%s reason=too many orders waiting for a result", sig.pair)
+            return
+        if last is not None and now - last < DEMO_DURATION_SECONDS - 5:     # previous option still running
             LOG.info("DEMO_ORDER_SKIPPED pair=%s reason=previous order still open", sig.pair)
             return
         last_by_pair[sig.pair] = now
+        last_sent["any"] = now
         record = {"pair": sig.pair, "direction": sig.direction, "signal_candle_open_utc": sig.candle_open_utc,
-                  "signal_delay_s": sig.signal_delay_s, "sent_at_epoch": now, "status": "SENDING"}
+                  "pattern": sig.pattern, "signal_delay_s": sig.signal_delay_s, "entry_boundary_epoch": boundary,
+                  "sent_at_epoch": None, "status": "SENDING"}
         orders.append(record)
-        tasks.append(asyncio.ensure_future(_demo_order_task(gw, record, active_id)))
+        tasks.append(asyncio.ensure_future(_demo_order_task(gw, record, active_id, boundary)))
         LOG.info("DEMO_ORDER_STARTED pair=%s direction=%s stake=%s duration=%ss signal_candle=%s", sig.pair,
                  sig.direction, STAKE, DEMO_DURATION_SECONDS, sig.candle_open_utc)
 
@@ -1836,16 +2247,26 @@ async def run_demo_trade(args: Any, client_factory: Optional[Callable[[], Any]] 
             await sleeper(DEMO_EVENT_GRACE_SECONDS)
 
     try:
-        return await run_scan(args, client_factory=client_factory, clock=clock, sleeper=sleeper,
-                              after_connect=after_connect, on_signal=_demo_signal_hook, on_finish=on_finish)
+        runner = run_live if preclose else run_scan
+        return await runner(args, client_factory=client_factory, clock=clock, sleeper=sleeper,
+                            after_connect=after_connect, on_signal=_demo_signal_hook, on_finish=on_finish)
     finally:
         gw = holder.get("gw")
         for t in tasks:
             if not t.done():
                 t.cancel()
+        if gw is not None:
+            for rec in orders:
+                inner = rec.get("result")
+                if isinstance(inner, Mapping):
+                    rec["facts"] = order_facts_from_events(gw.events, inner.get("order_id"))
+                    opened = rec["facts"].get("open_time_ms")
+                    if isinstance(opened, (int, float)) and rec.get("entry_boundary_epoch"):
+                        rec["entry_delay_after_open_s"] = round(opened / 1000.0 - rec["entry_boundary_epoch"], 2)
         _write_demo_files(args.output_dir, {"program_version": VERSION, "mode": "demo-trade",
                                             "order_count": gw.orders_sent if gw is not None else 0,
                                             "orders_attempted": len(orders), "max_orders": args.max_orders,
+                                            "halted": gw.halted if gw is not None else None,
                                             "demo_results": summarize_demo_orders(
                                                 [o.get("result") for o in orders
                                                  if o.get("status") == "RESULT_RECEIVED"])},
@@ -2014,6 +2435,25 @@ def _settle_pending(pending: list, ledger: list, pair: str, raw: Any, now: float
                         pair, iso_utc(q["ts"]))
 
 
+async def fetch_pairs(client: Any, pairs: list, limit: int, concurrency: int,
+                      timeout: Optional[float] = None) -> dict:
+    """Fetch candles for many pairs at once. Returns {pair: raw response or the Exception raised}."""
+    gate = asyncio.Semaphore(max(1, int(concurrency)))
+
+    async def one(item: dict) -> tuple:
+        async with gate:
+            try:
+                call = client.fetch_candles(item["active_id"], limit)
+                raw = await (asyncio.wait_for(call, timeout) if timeout else call)
+                return item["pair"], raw
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001  (one pair never stops the others)
+                return item["pair"], exc
+
+    return dict(await asyncio.gather(*(one(p) for p in pairs)))
+
+
 async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None,
                    clock: Callable[[], float] = time.time,
                    sleeper: Callable[[float], Any] = asyncio.sleep,
@@ -2112,6 +2552,8 @@ async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None
                 except Exception as exc:  # noqa: BLE001
                     LOG.error("CATALOGUE_REFRESH_FAIL detail=%s: %s (keeping previous pair list)",
                               type(exc).__name__, redact(str(exc), secrets))
+            conc = vars(args).get("concurrency", 1)
+            prefetched = await fetch_pairs(client, list(pairs), args.limit, conc) if conc > 1 else {}
             for item in list(pairs):
                 pair, active_id = item["pair"], item["active_id"]
                 st = stats(pair, active_id)
@@ -2120,7 +2562,12 @@ async def run_scan(args: Any, client_factory: Optional[Callable[[], Any]] = None
                     break
                 state = states.setdefault(pair, PairState())
                 try:
-                    raw = await client.fetch_candles(active_id, args.limit)
+                    if pair in prefetched:
+                        raw = prefetched[pair]
+                        if isinstance(raw, BaseException):
+                            raise raw
+                    else:
+                        raw = await client.fetch_candles(active_id, args.limit)
                     now = clock()
                     if "raw_shape" not in summary:
                         summary["raw_shape"] = describe_raw_shape(raw, now)
@@ -2236,9 +2683,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="candles per fetch (history default 1000; poll/scan use at most 150)")
     p.add_argument("--poll-offset", type=float, default=5.0,
                    help="seconds after each minute boundary at which to poll")
+    p.add_argument("--timing", choices=("auto", "closed", "preclose"), default="auto",
+                   help="preclose = decide just before the close and enter at the next open (demo-trade default)")
+    p.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY,
+                   help="candle requests in flight at once (1 = one pair after another)")
+    p.add_argument("--lead", type=float, default=PRECLOSE_LEAD_SECONDS,
+                   help="preclose: seconds before the candle close at which fetching starts")
+    p.add_argument("--no-pacing", dest="pace", action="store_false",
+                   help="demo-trade: do not spread orders over the run")
     p.add_argument("--confirm-demo-only", default="",
                    help=f"demo modes only: must equal {DEMO_CONFIRM_PHRASE}")
-    p.add_argument("--max-orders", type=int, default=1, help="demo-trade: demo orders per run (1..5)")
+    p.add_argument("--max-orders", type=int, default=1, help="demo-trade: demo orders per run (1..60)")
     p.add_argument("--max-runtime", type=float, default=None,
                    help="seconds before a safe stop; default = cycles x 60 + 900")
     return p
@@ -2254,6 +2709,12 @@ def main(argv: Optional[list] = None) -> int:
             parser.error(f"demo modes need --confirm-demo-only {DEMO_CONFIRM_PHRASE} (nothing was started)")
         if not 1 <= args.max_orders <= DEMO_HARD_CAP_ORDERS:
             parser.error(f"--max-orders must be 1..{DEMO_HARD_CAP_ORDERS}")
+    if not 1 <= args.concurrency <= 20:
+        parser.error("--concurrency must be 1..20")
+    if not 2.0 <= args.lead <= 20.0:
+        parser.error("--lead must be 2..20 seconds")
+    if args.timing == "auto":
+        args.timing = "preclose" if args.mode == "demo-trade" else "closed"
     if args.max_runtime is None:
         args.max_runtime = args.cycles * TIMEFRAME_SECONDS + 900.0
     if args.max_runtime <= 0:
@@ -2301,7 +2762,7 @@ def main(argv: Optional[list] = None) -> int:
 
     try:
         if args.mode == "scan":
-            return asyncio.run(run_scan(args))
+            return asyncio.run(run_live(args) if args.timing == "preclose" else run_scan(args))
         if args.mode == "history":
             return asyncio.run(run_history(args))
         if args.mode == "account":
